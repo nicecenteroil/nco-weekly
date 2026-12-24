@@ -13,36 +13,28 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Sarabun:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="app.css?v=6">
+<link rel="stylesheet" href="app.css?v=7">
 </head>
 <body>
 
-<header>
-  <div class="hbar">
-    <div class="brand">NICE <span>Weekly</span></div>
-    <div class="hmeta" id="hmeta"></div>
-    <span id="save-status" class="hint" style="margin-left:auto"></span>
-  </div>
-  <nav>
-    <button id="t1" class="on" onclick="go('plan')">วางแผน</button>
-    <button id="t2" onclick="go('run')">ประชุม</button>
-    <button id="t3" onclick="go('recap')">สรุป</button>
-    <button id="t4" onclick="go('tasks')">งานค้าง</button>
-  </nav>
-</header>
+<header class="top"><div class="in">
+  <div class="logo">NICE <span>Weekly</span></div>
+  <button class="save" id="save" type="button" data-a="retry" role="status" disabled></button>
+  <nav class="tabs" id="tabs" aria-label="หน้า"></nav>
+</div></header>
 
-<div class="wrap">
-  <section id="plan"></section>
-  <section id="run" hidden></section>
-  <section id="recap" hidden></section>
-  <section id="tasks" hidden></section>
-</div>
+<main id="app"></main>
 
-<div class="toast" id="toast"></div>
+<div id="sweep" aria-hidden="true"><p></p><h2></h2></div>
+<canvas id="fx" aria-hidden="true"></canvas>
+<dialog id="dlg"></dialog>
+<div class="toast" id="toast" role="status"><span></span><button type="button" hidden>เลิกทำ</button></div>
 <div class="ver" id="ver"></div>
 
-<script src="config.js?v=6"></script>
-<script src="api.js?v=6"></script>
-<script src="app.js?v=6"></script>
+<script src="config.js?v=7"></script>
+<script src="api.js?v=7"></script>
+<script src="fx.js?v=7"></script>
+<script src="oil.js?v=7"></script>
+<script src="app.js?v=7"></script>
 </body>
 </html>

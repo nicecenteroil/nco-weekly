@@ -1,3 +1,19 @@
 var CONFIG = {
-  API_URL: 'https://script.google.com/macros/s/AKfycbxmhjKopZvo384w_sncaoinKPkGrNVd_m6BBI9ugpo8pE0o37Qw1ocp75GTq6irT0_9RQ/exec'
+  API_URL: 'https://script.google.com/macros/s/AKfycbxmhjKopZvo384w_sncaoinKPkGrNVd_m6BBI9ugpo8pE0o37Qw1ocp75GTq6irT0_9RQ/exec',
+
+  // ทีม DSR ใช้กับปุ่มจดแยกคน สุ่มคนพูด และช่องคนรับงาน
+  TEAM: ['นา', 'นุช', 'เจี๊ยบ', 'มัดหมี่', 'แอน', 'มะปราง', 'เกลือ'],
+  ADMIN: ['เค้ก', 'ออย'],
+
+  // เรื่องประจำ: [ชื่อ, นาที, ช่วง am/pm]
+  REGULAR: [
+    ['ตรวจ Collection', 60, 'am'],
+    ['ถาม feedback ลูกค้าจากแต่ละเขต', 15, 'pm'],
+    ['โปรโมชั่นเดือนนี้', 15, 'pm'],
+    ['เอกสารที่ลูกค้ายังไม่ส่งคืน', 10, 'am']
+  ],
+
+  // วันเสาร์ที่บริษัทหยุด (ร่างปฏิทิน 2027) ใช้เตือนตอนเลือกวันประชุมเท่านั้น
+  HOLIDAYS: ['2027-01-02', '2027-03-06', '2027-05-01', '2027-06-05', '2027-07-03',
+             '2027-08-07', '2027-09-04', '2027-10-09', '2027-11-06', '2027-12-04']
 };
