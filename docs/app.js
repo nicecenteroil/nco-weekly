@@ -12,7 +12,7 @@ function ownOptions(cur){
   return keys.map(k=>`<option value="${esc(k)}" ${k===cur?'selected':''}>${esc(ownLabel(k))}</option>`).join('');
 }
 
-var APP_VERSION = '1.6.1';   // ขยับพร้อม VERSION ใน api/Code.js ทุกครั้ง
+var APP_VERSION = '1.6.2';   // ขยับพร้อม VERSION ใน api/Code.js ทุกครั้ง
 var M = null;
 var LIVE = false;   // true เมื่อได้ข้อมูลสดในเซสชันนี้แล้ว (ป้องกัน saveAgenda จาก stale cache)
 var _hiddenAt = 0;  // timestamp ที่ tab ถูกซ่อน ใช้กับ visibilitychange
@@ -289,7 +289,7 @@ function runView(){
   const S=seq();
   if(!S.length)return '<h2>ยังไม่มีหัวข้อ</h2><p class="sub">กลับไปเพิ่มในหน้าวางแผนก่อน</p>';
   if(RUN.idx<0){
-    const f=S[0],s=M.sessions.find(x=>x.id===f.s);
+    const f=S.find(i=>i.st==='todo')||S[0],s=M.sessions.find(x=>x.id===f.s);
     return `
     <h2>เริ่มงานวันเสาร์</h2>
     <p class="sub">${M.dateLabel} · ${S.length} หัวข้อ · ${M.sessions.map(x=>x.start+'–'+x.end).join(' และ ')}</p>
@@ -357,7 +357,11 @@ function queueView(){
 
 function doneMin(){return seq().filter(i=>i.st!=='todo').reduce((a,i)=>a+i.min,0);}
 function elapsed(){let s=RUN.sec;seq().forEach(i=>{if(i.st!=='todo')s+=i.spent||i.min*60;});return s;}
-function startMeeting(){RUN.idx=0;RUN.sec=0;toggle();}
+function startMeeting(){
+  const k=seq().findIndex(i=>i.st==='todo');
+  if(k<0){toast('คุยครบทุกหัวข้อแล้ว');go('recap');return;}
+  RUN.idx=k;RUN.sec=0;toggle();
+}
 function toggle(){
   RUN.on=!RUN.on; clearInterval(RUN.tick);
   if(RUN.on)startTick_();
@@ -604,7 +608,8 @@ function nextSaturdayAfter(dateStr) {
 
 function nextWeek(){
   if(!M) return;
-  const nextDate = nextSaturdayAfter(M.date);
+  // เปิดประชุมเก่าอยู่ก็ต้องได้เสาร์ข้างหน้า ไม่ใช่เสาร์ที่ผ่านไปแล้ว
+  const nextDate = nextSaturdayAfter(M.date > todayStr() ? M.date : todayStr());
   const nextWeekNo = M.week + 1;
   call('createMeeting',{date:nextDate,week_no:nextWeekNo,theme:''})
     .then(function(){go('plan');loadMeeting(nextDate);})
