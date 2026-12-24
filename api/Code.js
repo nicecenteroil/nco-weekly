@@ -42,7 +42,7 @@ function setupSheets() {
 // ---------------------------------------------------------------
 // Version
 // ---------------------------------------------------------------
-var VERSION = '1.6.1';
+var VERSION = '1.6.2';
 
 // ---------------------------------------------------------------
 // Helpers
@@ -110,6 +110,14 @@ function now_() {
 function toDateStr_(v) {
   if (v instanceof Date) return Utilities.formatDate(v, 'Asia/Bangkok', 'yyyy-MM-dd');
   return String(v);
+}
+
+// เลขสัปดาห์ ISO 8601 จาก 'YYYY-MM-DD' (สัปดาห์นับตามปีของวันพฤหัสในสัปดาห์นั้น)
+function isoWeek_(dateStr) {
+  var p = dateStr.split('-');
+  var d = new Date(Date.UTC(+p[0], +p[1] - 1, +p[2]));
+  d.setUTCDate(d.getUTCDate() + 4 - (d.getUTCDay() || 7));
+  return Math.ceil(((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
 }
 
 function uid_(prefix) {
@@ -292,7 +300,7 @@ function handleGetUpcoming_(payload) {
   }
   // fallback — คืนประชุมที่ผ่านมาตัวที่ใหม่ที่สุด (ไม่กรอง status)
   var past = meetings
-    .filter(function(m) { return toDateStr_(m.date) < today; })
+    .filter(function(m) { return toDateStr_(m.date) <= today; })   // รวมประชุมวันนี้ที่ปิดครบแล้ว
     .sort(function(a, b) {
       var da = toDateStr_(a.date), db = toDateStr_(b.date);
       return da > db ? -1 : da < db ? 1 : 0;
@@ -329,7 +337,7 @@ function handleCreateMeeting_(payload) {
   lock.waitLock(10000);
   try {
     var date   = payload.date;
-    var weekNo = payload.week_no;
+    var weekNo = isoWeek_(date);   // คิดจากวันที่เสมอ ไม่ใช้เลขที่หน้าเว็บส่งมา
     var theme  = payload.theme || '';
     var ts     = now_();
 
@@ -372,7 +380,11 @@ function handleCreateMeeting_(payload) {
         title: 'ช่วงบ่าย — ประชุมทีม', start_time: '13:30', end_time: '16:00' }
     ]);
 
-    var sorted     = meetings.slice().sort(function(a, b) {
+    // ประชุมก่อนหน้า = ก่อนวันที่สร้าง และไม่ใช่ประชุมที่จบแล้วแต่วันที่ถูกเลื่อนไปอนาคต
+    var sorted     = meetings.filter(function(m) {
+      var d = toDateStr_(m.date);
+      return d < date && !(d > todayBkk && String(m.status) === 'done');
+    }).sort(function(a, b) {
       var da = toDateStr_(a.date), db = toDateStr_(b.date);
       return da < db ? 1 : da > db ? -1 : 0;
     });
