@@ -1,1051 +1,708 @@
 /* =====================================================================
-   NCO Weekly — app.js
-   State: M โหลดจาก GAS API ผ่าน api.js
+   NICE Weekly — app.js (v2)
+   สามหน้า: เตรียม / ประชุม / สรุป   ข้อมูลมาจาก GAS API ผ่าน api.js
+   M = ประชุมที่เปิดอยู่   RUN = ตัวจับเวลา   Q = คิวงานเขียนที่รอส่งขึ้นชีต
    ===================================================================== */
+var APP_VERSION = '2.0.0';   // ขยับพร้อม VERSION ใน api/Code.js ทุกครั้ง
 
-const OWNERS={'DSR':'DSR','Castrol':'Castrol','NICE - Poom':'NICE · ภูมิ','NICE - Fern':'NICE · เฟิร์น'};
-// owner ที่ไม่อยู่ในรายการ (ข้อมูลเก่า เช่น "ภูมิ") ให้แสดงตามจริง ไม่ขึ้น undefined
-const ownLabel=k=>OWNERS[k]||k||'—';
-function ownOptions(cur){
-  const keys=Object.keys(OWNERS);
-  if(cur&&keys.indexOf(cur)===-1) keys.unshift(cur);
-  return keys.map(k=>`<option value="${esc(k)}" ${k===cur?'selected':''}>${esc(ownLabel(k))}</option>`).join('');
+/* ---------- ตัวช่วย ---------- */
+const $ = s => document.querySelector(s);
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+const pad = n => String(n).padStart(2, '0');
+const mins = t => { const [h, m] = String(t).split(':').map(Number); return h * 60 + m; };
+const hm = m => pad(Math.floor(m / 60) % 24) + ':' + pad(m % 60);
+const ms = s => pad(Math.floor(s / 60)) + ':' + pad(s % 60);
+const newId = p => p + '-' + Date.now() + '-' + Math.floor(Math.random() * 1e6);
+const store = {
+  get(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch (e) { return null; } },
+  set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+
+const DAY = ['อาทิตย์', 'จันทร์', 'อังคาร', 'พุธ', 'พฤหัส', 'ศุกร์', 'เสาร์'];
+const MON = ['มกราคม', 'กุมภาพันธ์', 'มีนาคม', 'เมษายน', 'พฤษภาคม', 'มิถุนายน', 'กรกฎาคม', 'สิงหาคม', 'กันยายน', 'ตุลาคม', 'พฤศจิกายน', 'ธันวาคม'];
+const MON3 = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
+const toDate = x => { const [a, b, c] = x.split('-').map(Number); return new Date(a, b - 1, c); };
+const iso = d => d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+const today = () => iso(new Date());
+const longDate = x => { const d = toDate(x); return DAY[d.getDay()] + ' ' + d.getDate() + ' ' + MON[d.getMonth()]; };
+const shortDate = x => { const d = toDate(x); return d.getDate() + ' ' + MON3[d.getMonth()]; };
+const daysTo = x => Math.round((toDate(x) - toDate(today())) / 864e5);
+const until = x => { const n = daysTo(x); return n > 1 ? `อีก ${n} วัน` : n === 1 ? 'พรุ่งนี้' : n === 0 ? 'วันนี้' : 'ผ่านมาแล้ว'; };
+const ago = x => { const n = x ? -daysTo(x) : 0; return !x ? '' : n <= 0 ? 'ครั้งนี้' : n < 7 ? n + ' วันก่อน' : Math.floor(n / 7) + ' สัปดาห์ก่อน'; };
+
+/* ---------- คน ---------- */
+// ชีตเก็บชื่อเจ้าของเรื่องแบบเดิม (NICE - Poom) หน้าเว็บแสดงชื่อที่เรียกกัน
+const TEAM = CONFIG.TEAM, REG = CONFIG.REGULAR, HOL = CONFIG.HOLIDAYS;
+const OWNERS = [['NICE - Poom', 'ภูมิ'], ['NICE - Fern', 'เฟิร์น'], ['DSR', 'ทีม DSR'], ['Castrol', 'Castrol']]
+  .concat(TEAM.concat(CONFIG.ADMIN).map(n => [n, n]));
+const PEOPLE = ['ภูมิ', 'เฟิร์น'].concat(TEAM, CONFIG.ADMIN);
+const ME = 'NICE - Poom', NOBODY = 'ยังไม่ระบุคน';
+const own = k => (OWNERS.find(o => o[0] === k) || [k, k || '—'])[1];
+const options = (list, cur) => (cur && !list.some(o => o[0] === cur) ? [[cur, cur]].concat(list) : list)
+  .map(o => `<option value="${esc(o[0])}" ${o[0] === cur ? 'selected' : ''}>${esc(o[1])}</option>`).join('');
+
+/* ---------- สถานะ ---------- */
+var M = null, LIVE = false;            // LIVE = ได้ข้อมูลสดแล้ว ก่อนหน้านั้นดูได้อย่างเดียว
+var R = null, LIST = null, TASKS = null;  // R = ประชุมเก่าที่เปิดดูในหน้าสรุป
+let TAB = 'plan', OPEN = '', SES = 'pm', DRAFT = '', NA = '', NAW = 'ภูมิ', DREW = [], SCREEN = '';
+const RUN = { id: '', base: 0, t0: 0, on: false };
+
+const get = id => M.items.find(i => i.id === id);
+const of = (s, D) => (D || M).items.filter(i => i.s === s);
+const sum = s => of(s).reduce((a, i) => a + i.min, 0);
+const seq = D => (D || M).sessions.flatMap(s => of(s.id, D));
+const ses = id => M.sessions.find(s => s.id === id) || M.sessions[0];
+const at = i => { let m = mins(ses(i.s).start); for (const x of of(i.s)) { if (x === i) break; m += x.min; } return hm(m); };
+const secNow = () => RUN.base + (RUN.on ? Math.floor((Date.now() - RUN.t0) / 1000) : 0);
+
+function mkItem(p) {
+  return Object.assign({ id: newId('I'), s: 'pm', t: '', own: ME, min: 15, note: '', acts: [], st: 'todo', spent: 0,
+                         carryFrom: '', prevNote: '', prevActs: [], n: 1 }, p);
 }
 
-var APP_VERSION = '1.6.2';   // ขยับพร้อม VERSION ใน api/Code.js ทุกครั้ง
-var M = null;
-var LIVE = false;   // true เมื่อได้ข้อมูลสดในเซสชันนี้แล้ว (ป้องกัน saveAgenda จาก stale cache)
-var _hiddenAt = 0;  // timestamp ที่ tab ถูกซ่อน ใช้กับ visibilitychange
-
-let TAB='plan',RUN={idx:-1,sec:0,on:false,tick:null},SEQ=0;
-const $=s=>document.querySelector(s);
-const esc=s=>(s||'').replace(/[<>&"]/g,c=>({'<':'&lt;','>':'&gt;','&':'&amp;','"':'&quot;'}[c]));
-const pad=n=>String(n).padStart(2,'0');
-const mins=t=>{const[h,m]=t.split(':').map(Number);return h*60+m;};
-const hhmm=v=>pad(Math.floor(v/60)%24)+':'+pad(v%60);
-const inSess=id=>M.items.filter(i=>i.s===id);
-const planned=id=>inSess(id).reduce((a,i)=>a+i.min,0);
-const cap=s=>mins(s.end)-mins(s.start);
-const seq=()=>M.sessions.flatMap(s=>inSess(s.id));
-const byId=id=>M.items.find(i=>i.id===id);
-
-function startAt(item){
-  const s=M.sessions.find(x=>x.id===item.s);
-  let m=mins(s.start);
-  for(const i of inSess(s.id)){if(i.id===item.id)break;m+=i.min;}
-  return hhmm(m);
-}
-function toast(msg){const t=$('#toast');t.textContent=msg;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),1700);}
-function copy(txt){navigator.clipboard?.writeText(txt).then(()=>toast('คัดลอกแล้ว — วางในไลน์กลุ่มได้เลย'),()=>toast('คัดลอกไม่สำเร็จ'));}
-const TABS=['plan','run','recap','tasks'];
-function go(tab){
-  TAB=tab;TABS.forEach((s,n)=>{$('#'+s).hidden=(s!==tab);$('#t'+(n+1)).classList.toggle('on',s===tab);});
-  if(tab==='tasks'&&!TASKS)loadTasks();
-  render();
+// แปลง payload จาก API เป็น state ของหน้าเว็บ
+function buildState(data) {
+  const sid = x => String(x).split('-').pop(), acts = {};
+  (data.actions || []).forEach(a => (acts[a.item_id] = acts[a.item_id] || []).push({ id: a.action_id, a: a.action, w: a.assignee }));
+  const sessions = data.sessions.slice().sort((a, b) => (+a.seq || 0) - (+b.seq || 0)).map(r => {
+    const id = sid(r.session_id);
+    return { id, seq: +r.seq || 1, title: r.title, name: id === 'am' ? 'เช้า' : 'บ่าย',
+             desc: String(r.title).split('—').pop().trim(), start: r.start_time, end: r.end_time };
+  });
+  return {
+    mid: data.meeting.meeting_id, date: data.meeting.date, week: +data.meeting.week_no || 0, isPast: !!data.isPast, sessions,
+    items: data.items.slice().sort((a, b) => (+a.seq || 0) - (+b.seq || 0)).map(r => mkItem({
+      id: String(r.item_id) || newId('I'), s: sid(r.session_id), t: String(r.topic), own: r.owner, min: +r.planned_min || 15,
+      note: String(r.note || ''), acts: acts[r.item_id] || [], st: r.status, spent: +r.actual_sec || 0,
+      carryFrom: String(r.carry_from || ''), prevNote: r.prev_note || '',
+      prevActs: (r.prev_actions || []).map(a => ({ id: a.action_id, a: a.action, w: a.assignee })),
+      n: +r.seen || (r.carry_from ? 2 : 1)
+    })),
+    parks: data.parking.map(r => String(r.text)),
+    loose: data.loose || []
+  };
 }
 
-/* ================= AUTOSAVE ================= */
-var _dirtyTimer = null;
-
-function updateSaveStatus(state, ts) {
-  var el = document.getElementById('save-status');
-  if (!el) return;
-  if (state === 'saving') {
-    el.className = 'hint'; el.style.color = ''; el.style.cursor = '';
-    el.textContent = 'กำลังบันทึก…'; el.onclick = null;
-  } else if (state === 'ok') {
-    el.className = 'hint'; el.style.color = ''; el.style.cursor = '';
-    el.textContent = 'บันทึกแล้ว ' + ts; el.onclick = null;
-  } else if (state === 'err') {
-    el.className = 'hint'; el.style.color = 'var(--red)'; el.style.cursor = 'pointer';
-    el.textContent = 'บันทึกไม่สำเร็จ กดเพื่อลองใหม่';
-    el.onclick = function() { saveAgenda(); };
-  } else if (state === 'stale') {
-    el.className = 'hint'; el.style.color = ''; el.style.cursor = '';
-    el.textContent = 'กำลังอัปเดต…'; el.onclick = null;
-  } else if (state === 'cached') {
-    el.className = 'hint'; el.style.color = 'var(--ink3)'; el.style.cursor = '';
-    el.textContent = 'ใช้ข้อมูลล่าสุดเมื่อ ' + ts; el.onclick = null;
-  } else if (state === 'clear') {
-    el.className = 'hint'; el.style.color = ''; el.style.cursor = '';
-    el.textContent = ''; el.onclick = null;
-  }
+/* ---------- ข้อความแจ้งและเลิกทำ ---------- */
+let undoFn = null, toastTimer = 0;
+function toast(msg, undo) {
+  const t = $('#toast');
+  undoFn = undo || null;
+  t.firstElementChild.textContent = msg; t.lastElementChild.hidden = !undo; t.classList.add('on');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.remove('on'), undo ? 6000 : 2800);
+}
+$('#toast button').onclick = () => { $('#toast').classList.remove('on'); if (undoFn) undoFn(); undoFn = null; draw(); };
+const snap = () => { const c = JSON.stringify([M.items, M.loose]); return () => { [M.items, M.loose] = JSON.parse(c); markDirty(); }; };
+function copy(txt) {
+  const no = () => toast('คัดลอกไม่ได้ ลองเลือกข้อความเอง');
+  try { navigator.clipboard.writeText(txt).then(() => toast('คัดลอกแล้ว วางในไลน์กลุ่มได้เลย'), no); } catch (e) { no(); }
 }
 
-function markDirty() {
-  if (!LIVE) return;
-  clearTimeout(_dirtyTimer);
-  _dirtyTimer = setTimeout(saveAgenda, 1200);
+/* =====================================================================
+   บันทึก — งานเขียนทุกอย่างเข้าคิวเดียว ส่งทีละอันตามลำดับ
+   หน้าเว็บตั้ง id ของหัวข้อ งาน และเรื่องพักไว้เอง ส่งซ้ำจึงไม่ได้แถวซ้อน
+   คิวอยู่ใน localStorage ด้วย เน็ตหลุดหรือรีเฟรชกลางประชุมข้อมูลไม่หาย
+   ===================================================================== */
+const Q_KEY = 'nco_weekly_queue', RUN_KEY = 'nco_weekly_run2', CACHE_KEY = 'nco_weekly_cache';
+let Q = (store.get(Q_KEY) || []).filter(j => Date.now() - j.ts < 12 * 3600e3);
+let sending = false, dirtyTimer = 0, retryTimer = 0, fails = 0, waiters = [];
+
+function saveStatus(txt, bad) { const e = $('#save'); e.textContent = txt; e.classList.toggle('err', !!bad); e.disabled = !bad; }
+function enqueue(action, payload) {
+  const tail = Q[Q.length - 1];
+  if (action === 'saveAgenda' && tail && !tail.busy && tail.action === action && tail.payload.meeting_id === payload.meeting_id) Q.pop();
+  Q.push({ action, payload, ts: Date.now() });
+  store.set(Q_KEY, Q); pump();
 }
+function pump() {
+  if (sending) return;
+  clearTimeout(retryTimer);
+  if (!Q.length) { waiters.splice(0).forEach(w => w.ok()); return; }
+  const job = Q[0];
+  sending = job.busy = true; saveStatus('กำลังบันทึก');
+  call(job.action, job.payload).then(() => {
+    sending = false; fails = 0; Q.shift(); store.set(Q_KEY, Q.length ? Q : null);
+    if (!Q.length) { const d = new Date(); saveStatus('บันทึกแล้ว ' + pad(d.getHours()) + ':' + pad(d.getMinutes())); }
+    pump();
+  }, err => {
+    sending = job.busy = false; fails++;
+    waiters.splice(0).forEach(w => w.no(err));
+    if (err.authFailed) { store.set(Q_KEY, Q); return logout(); }
+    saveStatus('ยังไม่ได้บันทึก กดเพื่อลองใหม่', true);
+    // API ตัวเก่ายังกันแถวซ้ำไม่ได้ จึงให้ลองใหม่เองเฉพาะเมื่อเวอร์ชันตรงกัน
+    if (window.API_VERSION === APP_VERSION) retryTimer = setTimeout(pump, Math.min(60, 4 * fails) * 1000);
+  });
+}
+const drained = () => { flush(); return Q.length ? new Promise((ok, no) => { waiters.push({ ok, no }); pump(); }) : Promise.resolve(); };
+window.addEventListener('online', pump);
+
+function markDirty() { if (!LIVE) return; clearTimeout(dirtyTimer); dirtyTimer = setTimeout(flush, 1200); }
+function flush() { if (!dirtyTimer) return; clearTimeout(dirtyTimer); dirtyTimer = 0; saveAgenda(); }
+window.addEventListener('pagehide', flush);
 
 function saveAgenda() {
   if (!M || !LIVE) return;
-  clearTimeout(_dirtyTimer);
-  _dirtyTimer = null;
-  updateSaveStatus('saving');
-  var hadNew = M.items.some(function(i) { return !i.apiId; });
-  var seqMap = {};
-  M.sessions.forEach(function(s) { seqMap[s.id] = 0; });
-  var payload = {
-    meeting_id: M.meetingId,
-    sessions: M.sessions.map(function(s) {
-      return {
-        session_id: M.meetingId + '-' + s.id,
-        meeting_id: M.meetingId,
-        seq: s.seq,
-        title: s.title,
-        start_time: s.start,
-        end_time: s.end
-      };
-    }),
-    items: M.items.map(function(i) {
-      seqMap[i.s]++;
-      return {
-        item_id: i.apiId || '',
-        meeting_id: M.meetingId,
-        session_id: M.meetingId + '-' + i.s,
-        seq: seqMap[i.s],
-        topic: i.t,
-        owner: i.own,
-        planned_min: i.min,
-        actual_sec: i.spent || '',
-        note: i.note || '',
-        status: i.st,
-        carry_from: i.carryFrom || ''
-      };
-    })
-  };
-  call('saveAgenda', payload).then(function() {
-    var now = new Date();
-    var ts = pad(now.getHours()) + ':' + pad(now.getMinutes());
-    updateSaveStatus('ok', ts);
-    if (hadNew) refreshApiIds_();
-  }).catch(function() {
-    updateSaveStatus('err');
+  enqueue('saveAgenda', {
+    meeting_id: M.mid,
+    sessions: M.sessions.map(s => ({ session_id: M.mid + '-' + s.id, meeting_id: M.mid, seq: s.seq, title: s.title, start_time: s.start, end_time: s.end })),
+    items: M.sessions.flatMap(s => of(s.id).map((i, k) => ({
+      item_id: i.id, meeting_id: M.mid, session_id: M.mid + '-' + s.id, seq: k + 1, topic: i.t, owner: i.own, planned_min: i.min,
+      actual_sec: i.spent || '', note: i.note, status: i.st, carry_from: i.carryFrom
+    })))
   });
 }
 
-function refreshApiIds_() {
-  call('getMeeting', { date: M.date }).then(function(data) {
-    if (!data || !data.items) return;
-    var seqCounter = {};
-    M.sessions.forEach(function(s) { seqCounter[s.id] = 0; });
-    var localByKey = {};
-    M.items.forEach(function(item) {
-      seqCounter[item.s]++;
-      localByKey[item.s + ':' + seqCounter[item.s]] = item;
-    });
-    var freshSeq = {};
-    data.items.forEach(function(r) {
-      var sid = r.session_id.split('-').pop();
-      freshSeq[sid] = (freshSeq[sid] || 0) + 1;
-      var key = sid + ':' + freshSeq[sid];
-      if (localByKey[key] && !localByKey[key].apiId) {
-        localByKey[key].apiId = r.item_id;
-      }
-    });
-  });
+/* =====================================================================
+   เตรียม
+   ===================================================================== */
+// อ่านบรรทัดเดียวให้เป็นหัวข้อ เช่น "ภาษีป้าย 15 นาที @เฟิร์น #เช้า"
+function parse(x) {
+  let min = 15, who = ME, s = SES, t = x;
+  t = t.replace(/(^|\s)(\d{1,3})\s*(?:นาที|น\.?)(?=\s|$)/, (m, a, n) => { min = Math.max(1, +n); return ' '; });
+  t = t.replace(/@(\S+)/, (m, n) => { const f = OWNERS.find(o => o[1].toLowerCase().startsWith(n.toLowerCase())); if (!f) return m; who = f[0]; return ''; });
+  t = t.replace(/#(เช้า|บ่าย)/, (m, n) => { s = n === 'เช้า' ? 'am' : 'pm'; return ''; });
+  return { t: t.replace(/\s+/g, ' ').trim(), min, own: who, s };
+}
+function addLines(txt) {
+  const r = txt.split(/\n/).map(l => parse(l.replace(/^\s*(?:[-•*]|\d+[.)])\s+/, ''))).filter(p => p.t);
+  r.forEach(p => M.items.push(mkItem(p)));
+  if (r.length) markDirty();
+  return r;
 }
 
-/* ================= PLAN ================= */
-function planView(){
-  return `
-  <h2>วาระ ${M.dateLabel}</h2>
-  <p class="sub">Week ${M.week} · ${esc(M.theme)}</p>
-
-  ${M.isPast ? '<div class="acts" style="margin-bottom:16px"><button id="next-week-btn" class="btn o" onclick="nextWeek()">สร้างวาระเสาร์หน้า</button></div>' : ''}
-
-  ${M.sessions.map(sessionCard).join('')}
-
-  <div class="acts" style="margin-top:16px">
-    <button class="btn o" onclick="share()">สร้างข้อความแจ้งทีม</button>
-    <button class="btn ghost" onclick="go('run')">เริ่มประชุม</button>
-  </div>
-
-  <h2>ค้างจากสัปดาห์ที่แล้ว</h2>
-  <p class="sub">งานที่ยังไม่ปิด ดันขึ้นวาระได้ในคลิกเดียว</p>
-  <div class="card" style="padding:4px 14px 12px">
-    ${M.lastActions.length ? M.lastActions.map((a,n)=>`
-      <div class="person">
-        <div class="avatar">${esc(a.who.slice(0,2))}</div>
-        <div style="flex:1">
-          <div style="${a.done?'text-decoration:line-through;color:var(--ink3)':''}">${esc(a.act)}</div>
-          <div class="sub" style="margin:2px 0 0">${esc(a.who)} · ${a.done?'ปิดแล้ว':'<b style="color:var(--amber)">ยังไม่ปิด</b>'}</div>
-        </div>
-        ${a.done?'':`<button class="btn ghost sm" onclick="pull(${n})">ขึ้นวาระ</button>`}
-      </div>`).join('') : '<p class="sub" style="padding:8px 0">ไม่มีงานค้างจากสัปดาห์ที่แล้ว</p>'}
-  </div>`;
-}
-
-function sessionCard(s){
-  const list=inSess(s.id);
-  return `
-  <div class="card sess">
-    <div class="shead">
-      <div class="stitle">${esc(s.title)}</div>
-      <div class="stime">${s.start}–${s.end}</div>
-    </div>
-    <div class="gauge" id="g-${s.id}">${gaugeBars(s)}</div>
-    <div class="gmeta" id="gm-${s.id}">${gaugeText(s)}</div>
-    <div class="rows">${list.length?list.map(itemRow).join(''):'<div class="row"><div></div><div class="hint" style="padding:8px 9px">ยังไม่มีหัวข้อในช่วงนี้</div></div>'}</div>
-    <div class="quick">
-      <input type="text" id="q-${s.id}" placeholder="พิมพ์หัวข้อที่แจ้งเพิ่มเข้ามา แล้วกด Enter"
-             onkeydown="if(event.key==='Enter')quickAdd('${s.id}')">
-      <button class="btn ghost sm" onclick="quickAdd('${s.id}')">เพิ่ม</button>
-    </div>
-  </div>`;
-}
-
-function gaugeBars(s){
-  const c=cap(s),list=inSess(s.id),p=planned(s.id),base=Math.max(c,p)||1;
-  return list.map(i=>`<i style="width:${i.min/base*100}%;background:${i.carry?'#E9C46A':'var(--o)'};opacity:${i.carry?1:.72}"></i>`).join('');
-}
-function gaugeText(s){
-  const c=cap(s),p=planned(s.id),d=c-p,n=inSess(s.id).length;
-  return `<span>${n} หัวข้อ · วางไว้ <b>${p}</b> นาที จากช่วงเวลา ${c} นาที</span>`+
-    (d>=0?`<span>เหลือว่าง <b>${d}</b> นาที</span>`
-         :`<span class="over">เกินเวลา <b>${-d}</b> นาที — ตัดหัวข้อหรือย้ายไปสัปดาห์หน้า</span>`);
-}
-function paint(){
-  M.sessions.forEach(s=>{
-    const g=document.getElementById('g-'+s.id); if(g)g.innerHTML=gaugeBars(s);
-    const m=document.getElementById('gm-'+s.id); if(m)m.innerHTML=gaugeText(s);
-  });
-  document.querySelectorAll('[data-at]').forEach(el=>{const i=byId(+el.dataset.at);if(i)el.textContent=startAt(i);});
-}
-
-function itemRow(i){
-  const other=i.s==='am'?'บ่าย':'เช้า';
-  return `
-  <div class="row">
-    <div class="at" data-at="${i.id}">${startAt(i)}</div>
-    <div>
-      <input class="t-in" value="${esc(i.t)}" aria-label="ชื่อหัวข้อ" oninput="byId(${i.id}).t=this.value;markDirty()">
-      <div class="ctl">
-        <select onchange="byId(${i.id}).own=this.value;markDirty()">
-          ${ownOptions(i.own)}
-        </select>
-        <input type="number" min="5" step="5" value="${i.min}" onchange="byId(${i.id}).min=Math.max(5,+this.value||5);paint();markDirty()">
-        <span class="unit">นาที</span>
-        ${i.carry?'<span class="chip carry">ยกมา</span>':''}
-        <button class="icon" title="เลื่อนขึ้น" onclick="move(${i.id},-1)">↑</button>
-        <button class="icon" title="เลื่อนลง" onclick="move(${i.id},1)">↓</button>
-        <button class="icon" title="ย้ายไปช่วง${other}" onclick="swap(${i.id})">⇄</button>
-        <button class="icon" title="ลบหัวข้อ" onclick="del(${i.id})">×</button>
-      </div>
-      <input class="n-in" value="${esc(i.note)}" placeholder="โน้ตสั้น ๆ (ไม่ใส่ก็ได้)" oninput="byId(${i.id}).note=this.value;markDirty()">
-      ${prevBlock(i)}
-    </div>
-  </div>`;
-}
-
-// บริบทจากครั้งก่อน ของหัวข้อที่ยกมา — โน้ตเดิม + งานที่ยังค้าง
-function prevBlock(i){
-  if(!i.prevNote&&!(i.prevActs&&i.prevActs.length))return '';
-  return `<div class="prev">
-    <div class="prev-h">ครั้งก่อน</div>
-    ${i.prevNote?`<div class="prev-n">${esc(i.prevNote)}</div>`:''}
-    ${(i.prevActs||[]).map(a=>`<div class="prev-a">→ ${esc(a.action)}${a.assignee?` <span class="who">${esc(a.assignee)}</span>`:''}</div>`).join('')}
-  </div>`;
-}
-
-function quickAdd(sid){
-  const el=document.getElementById('q-'+sid),t=el.value.trim(); if(!t)return;
-  M.items.push({id:++SEQ,s:sid,t,own:'NICE - Poom',min:15,carry:false,carryFrom:'',note:'',act:'',who:'',st:'todo',apiId:'',spent:0});
-  markDirty();
-  render(); document.getElementById('q-'+sid).focus(); toast('เพิ่มแล้ว ตั้งไว้ 15 นาที ปรับได้');
-}
-function pull(n){
-  const a=M.lastActions[n];
-  M.items.push({id:++SEQ,s:'pm',t:'[ติดตาม] '+a.act+(a.who?' ('+a.who+')':''),own:'NICE - Poom',min:5,carry:true,carryFrom:a.id||'',note:'',act:'',who:'',acts:[],prevNote:'',prevActs:[],st:'todo',apiId:'',spent:0});
-  M.lastActions.splice(n,1);
-  markDirty();
-  render(); toast('ดันขึ้นวาระช่วงบ่ายแล้ว');
-}
-function del(id){M.items=M.items.filter(x=>x.id!==id);markDirty();render();}
-function swap(id){const i=byId(id);i.s=(i.s==='am'?'pm':'am');markDirty();render();toast('ย้ายช่วงแล้ว');}
-function move(id,d){
-  const i=byId(id),list=inSess(i.s),k=list.indexOf(i),j=k+d;
-  if(j<0||j>=list.length)return;
-  const a=M.items.indexOf(list[k]),b=M.items.indexOf(list[j]);
-  [M.items[a],M.items[b]]=[M.items[b],M.items[a]];
-  markDirty();
-  render();
-}
-
-function share(){
-  const txt=`📌 ประชุมทีม DSR — ${M.dateLabel}
-หัวข้อหลัก: ${M.theme}
-
-`+M.sessions.map(s=>`▪️ ${s.title}  (${s.start}–${hhmm(mins(s.start)+planned(s.id))})
-`+inSess(s.id).map(i=>`  ${startAt(i)}  ${i.t} — ${ownLabel(i.own)} (${i.min}น.)`).join('\n')).join('\n\n')+`
-
-ใครมีเรื่องแจ้งเพิ่ม ตอบในไลน์ก่อนศุกร์ 17:00 เดี๋ยวแทรกเข้าวาระให้`;
-  copy(txt);
-}
-
-/* ================= RUN ================= */
-function runView(){
-  const S=seq();
-  if(!S.length)return '<h2>ยังไม่มีหัวข้อ</h2><p class="sub">กลับไปเพิ่มในหน้าวางแผนก่อน</p>';
-  if(RUN.idx<0){
-    const f=S.find(i=>i.st==='todo')||S[0],s=M.sessions.find(x=>x.id===f.s);
-    return `
-    <h2>เริ่มงานวันเสาร์</h2>
-    <p class="sub">${M.dateLabel} · ${S.length} หัวข้อ · ${M.sessions.map(x=>x.start+'–'+x.end).join(' และ ')}</p>
-    <div class="stage">
-      <div class="kicker">${esc(s.title)} · หัวข้อแรก</div>
-      <h3>${esc(f.t)}</h3>
-      <div class="ctl" style="padding-left:0"><span class="chip">${esc(ownLabel(f.own))}</span><span class="chip">${f.min} นาที</span></div>
-      <div class="acts"><button class="btn o" onclick="startMeeting()">เริ่มจับเวลา</button></div>
-      <p class="hint" style="margin-top:12px">ระหว่างประชุม แก้ชื่อหัวข้อ แทรกหัวข้อ หรือขยายเวลาได้ตลอด</p>
-    </div>
-    ${queueView()}`;
-  }
-  const i=S[RUN.idx],over=RUN.sec>i.min*60,s=M.sessions.find(x=>x.id===i.s);
-  const behind=doneMin()*60-elapsed();
-  const dn=S.filter(x=>x.st!=='todo').length;
-
-  return `
-  <h2>${esc(s.title)}</h2>
-  <p class="sub">หัวข้อ ${RUN.idx+1}/${S.length} · ปิดไปแล้ว ${dn}</p>
-
-  <div class="stage">
-    <div class="kicker">${esc(ownLabel(i.own))} · ตั้งไว้ ${i.min} นาที</div>
-    <h3><input value="${esc(i.t)}" aria-label="ชื่อหัวข้อ" oninput="byId(${i.id}).t=this.value;markDirty()"></h3>
-    ${prevBlock(i)}
-    <div class="clock">
-      <div class="timer ${over?'over':''}">${pad(Math.floor(RUN.sec/60))}:${pad(RUN.sec%60)}</div>
-      <div class="of">/ ${pad(i.min)}:00</div>
-      <span class="pace ${behind>-60?'ok':'late'}">${Math.abs(behind)<60?'ตรงตามแผน':behind>0?'เร็วกว่าแผน '+Math.round(behind/60)+' นาที':'ช้ากว่าแผน '+Math.round(-behind/60)+' นาที'}</span>
-      <button class="btn ghost sm" onclick="toggle()">${RUN.on?'พัก':'เดินต่อ'}</button>
-      <button class="btn ghost sm" onclick="bump(${i.id})">+5 นาที</button>
-      <button class="btn ghost sm proj-btn" onclick="toggleProj()">${PROJ?'ตัวหนังสือปกติ':'โหมดฉายจอ'}</button>
-    </div>
-
-    <label for="nn">บันทึกที่คุยกัน</label>
-    <textarea id="nn" oninput="byId(${i.id}).note=this.value;markDirty()" placeholder="สรุปสั้น ๆ ว่าตกลงอะไร">${esc(i.note)}</textarea>
-    <div class="two">
-      <div><label for="na">Next action</label>
-        <input class="f-in" id="na" value="${esc(i.act)}" oninput="byId(${i.id}).act=this.value;saveRun_()" placeholder="สิ่งที่ต้องไปทำต่อ"></div>
-      <div><label for="nw">ใครทำ</label>
-        <input class="f-in" id="nw" value="${esc(i.who)}" oninput="byId(${i.id}).who=this.value;saveRun_()" placeholder="ชื่อ"></div>
-    </div>
-
-    <div class="acts">
-      <button class="btn" onclick="close_('done')">ปิดหัวข้อ ไปต่อ</button>
-      <button class="btn ghost" onclick="close_('moved')">ยกไปสัปดาห์หน้า</button>
-      <button class="btn ghost" onclick="insert()">+ แทรกหัวข้อ</button>
-      <button class="btn ghost" onclick="parkAdd()">+ Parking lot</button>
-    </div>
-  </div>
-
-  ${M.park.length?`<div class="card park" style="padding:10px 14px;margin-top:12px">
-    <div class="sub" style="margin:0 0 2px">Parking lot — เรื่องนอกวาระ ไว้คุยท้ายประชุม</div>
-    <ul style="margin:0;padding:0">${M.park.map(p=>`<li>${esc(p)}</li>`).join('')}</ul></div>`:''}
-
-  ${queueView()}`;
-}
-
-function queueView(){
-  const S=seq(),cur=RUN.idx>=0?S[RUN.idx]:null;
-  return '<h2>ลำดับทั้งวัน</h2><div class="queue">'+M.sessions.map(s=>
-    `<div class="qsess">${esc(s.title)} · ${s.start}–${s.end}</div>`+
-    inSess(s.id).map(i=>`<div class="qrow ${i.st} ${cur&&cur.id===i.id?'now':''}"><div class="at">${startAt(i)}</div><span>${esc(i.t)}</span></div>`).join('')
-  ).join('')+'</div>';
-}
-
-function doneMin(){return seq().filter(i=>i.st!=='todo').reduce((a,i)=>a+i.min,0);}
-function elapsed(){let s=RUN.sec;seq().forEach(i=>{if(i.st!=='todo')s+=i.spent||i.min*60;});return s;}
-function startMeeting(){
-  const k=seq().findIndex(i=>i.st==='todo');
-  if(k<0){toast('คุยครบทุกหัวข้อแล้ว');go('recap');return;}
-  RUN.idx=k;RUN.sec=0;toggle();
-}
-function toggle(){
-  RUN.on=!RUN.on; clearInterval(RUN.tick);
-  if(RUN.on)startTick_();
-  saveRun_();
-  render();
-}
-function startTick_(){
-  clearInterval(RUN.tick);
-  RUN.tick=setInterval(()=>{RUN.sec++;paintTimer();if(RUN.sec%5===0)saveRun_();},1000);
-}
-
-/* ---------- ตัวจับเวลาไม่หายเมื่อรีเฟรช ----------
-   เก็บหัวข้อที่กำลังคุย วินาทีที่ใช้ สถานะเดิน/พัก และ next action ที่พิมพ์ค้างไว้ ลง localStorage
-   เปิดหน้าใหม่ในประชุมเดิม → กลับมาที่หัวข้อเดิม เวลาเดินต่อจากเดิม (นับช่วงที่หน้าปิดไปด้วย ถ้ากำลังเดินอยู่) */
-var RUN_KEY='nco_weekly_run';
-function saveRun_(){
-  try{
-    if(!M||RUN.idx<0){localStorage.removeItem(RUN_KEY);return;}
-    const i=seq()[RUN.idx]; if(!i)return;
-    localStorage.setItem(RUN_KEY,JSON.stringify({mid:M.meetingId,item:i.apiId,sec:RUN.sec,on:RUN.on,ts:Date.now(),act:i.act||'',who:i.who||''}));
-  }catch(e){}
-}
-function clearRun_(){try{localStorage.removeItem(RUN_KEY);}catch(e){}}
-function restoreRun_(){
-  if(!M)return false;
-  let r=null; try{r=JSON.parse(localStorage.getItem(RUN_KEY)||'null');}catch(e){}
-  if(!r||r.mid!==M.meetingId||!r.item)return false;
-  if(RUN.idx>=0){ // state ถูกโหลดใหม่ระหว่างพัก — คืน next action ที่พิมพ์ค้างไว้ให้หัวข้อเดิม
-    const cur=seq()[RUN.idx]; if(cur&&cur.apiId===r.item){cur.act=r.act||'';cur.who=r.who||'';}
-    return false;
-  }
-  if(Date.now()-r.ts>12*3600*1000){clearRun_();return false;}
-  const S=seq(), k=S.findIndex(x=>x.apiId===r.item);
-  if(k<0||S[k].st!=='todo'){clearRun_();return false;}
-  RUN.idx=k;
-  RUN.sec=r.sec+(r.on?Math.floor((Date.now()-r.ts)/1000):0);
-  S[k].act=r.act||''; S[k].who=r.who||'';
-  RUN.on=!!r.on; if(RUN.on)startTick_();
-  TAB='run'; TABS.forEach((s,n)=>{$('#'+s).hidden=(s!=='run');$('#t'+(n+1)).classList.toggle('on',s==='run');});
-  toast('กลับมาที่หัวข้อเดิม — เวลาเดินต่อจากเดิม');
-  return true;
-}
-
-/* ---------- โหมดฉายจอ ---------- */
-var PROJ=false; try{PROJ=localStorage.getItem('nco_weekly_proj')==='1';}catch(e){}
-function toggleProj(){PROJ=!PROJ;try{localStorage.setItem('nco_weekly_proj',PROJ?'1':'0');}catch(e){}render();}
-function paintTimer(){
-  const el=document.querySelector('.timer'); if(!el)return;
-  el.textContent=pad(Math.floor(RUN.sec/60))+':'+pad(RUN.sec%60);
-  el.classList.toggle('over',RUN.sec>seq()[RUN.idx].min*60);
-}
-function bump(id){byId(id).min+=5;markDirty();render();toast('ขยายหัวข้อนี้อีก 5 นาที');}
-function insert(){
-  const t=prompt('หัวข้อที่แทรกเข้ามา:'); if(!t)return;
-  const cur=seq()[RUN.idx],at=M.items.indexOf(cur);
-  M.items.splice(at+1,0,{id:++SEQ,s:cur.s,t,own:'NICE - Poom',min:10,carry:false,carryFrom:'',note:'',act:'',who:'',st:'todo',apiId:'',spent:0});
-  markDirty();
-  render(); toast('แทรกเป็นหัวข้อถัดไปแล้ว');
-}
-function parkAdd(){
-  const v=prompt('เรื่องนอกวาระที่โผล่ขึ้นมา:');
-  if(!v) return;
-  call('addParking',{meeting_id:M.meetingId,text:v})
-    .then(function(){M.park.push(v);render();})
-    .catch(function(){toast('บันทึก Parking lot ไม่สำเร็จ');});
-}
-function close_(st){
-  const S=seq(),i=S[RUN.idx];
-  if(!i.apiId){
-    alert('หัวข้อนี้ยังไม่ได้บันทึก — รอสักครู่แล้วลองอีกครั้ง');
-    return;
-  }
-  const capturedSec=RUN.sec;
-  updateSaveStatus('saving');
-  call('closeItem',{
-    meeting_id:M.meetingId,
-    item_id:i.apiId,
-    status:st,
-    actual_sec:capturedSec,
-    note:i.note,
-    action:i.act||'',
-    assignee:i.who||''
-  }).then(function(){
-    i.st=st; i.spent=capturedSec;
-    if(i.act){ i.acts=(i.acts||[]).concat([{action:i.act,assignee:i.who}]); i.act=''; i.who=''; }
-    var now=new Date();
-    updateSaveStatus('ok',pad(now.getHours())+':'+pad(now.getMinutes()));
-    TASKS=null;
-    if(RUN.idx<S.length-1){RUN.idx++;RUN.sec=0;saveRun_();render();}
-    else{clearInterval(RUN.tick);RUN.on=false;RUN.idx=-1;clearRun_();toast('จบแล้ว — ไปหน้าสรุป');go('recap');}
-  }).catch(function(err){
-    updateSaveStatus('err');
-    alert('บันทึกไม่สำเร็จ: '+(String(err)||'').slice(0,80)+'\nกรุณาลองอีกครั้ง');
-  });
-}
-
-/* ================= RECAP ================= */
-// สรุปแสดงทุกหัวข้อที่คุยแล้ว (ปิดแล้ว + ต่อสัปดาห์หน้า) พร้อมโน้ตและงานที่ต้องทำต่อ
-// R = ประชุมที่เลือกดูจากประวัติ (ไม่แตะ M) — null แปลว่าดูประชุมปัจจุบัน
-var R = null, MEETING_LIST = null;
-const ST_LABEL={done:'ปิดแล้ว',moved:'ต่อสัปดาห์หน้า',todo:'ยังไม่ได้คุย'};
-
-function recapData(){ return R||M; }
-function talked(D){ return D.items.filter(i=>i.st==='done'||i.st==='moved'); }
-function itemActs(i){
-  const a=(i.acts||[]).slice();
-  if(i.act&&!a.some(x=>x.action===i.act)) a.push({action:i.act,assignee:i.who});
-  return a;
-}
-function fmtMin(sec){ const m=Math.round((sec||0)/60); return m?m+' นาที':'<1 นาที'; }
-
-function minutesText(D){
-  D=D||recapData();
-  const T=talked(D), todo=D.items.filter(i=>i.st==='todo');
-  let n=0;
-  const body=D.sessions.map(s=>{
-    const list=T.filter(i=>i.s===s.id);
-    if(!list.length) return '';
-    return `▪️ ${s.title}\n`+list.map(i=>{
-      n++;
-      let t=`${n}. ${i.t}${i.st==='moved'?' (ต่อสัปดาห์หน้า)':''}`;
-      if(i.note) t+='\n'+i.note.trim().split('\n').filter(x=>x.trim()).map(x=>'   '+x.trim()).join('\n');
-      itemActs(i).forEach(a=>{ t+=`\n   ➜ ${a.action}${a.assignee?' — '+a.assignee:''}`; });
-      return t;
-    }).join('\n\n');
-  }).filter(Boolean).join('\n\n');
-
-  const allActs=[]; T.forEach(i=>itemActs(i).forEach(a=>allActs.push(a)));
-  const by={}; allActs.forEach(a=>{const w=a.assignee||'ยังไม่ระบุคน';(by[w]=by[w]||[]).push(a.action);});
-
-  return `📝 สรุปประชุมทีม DSR — ${D.dateLabel}\n\n`+(body||'— ยังไม่มีหัวข้อที่คุย —')+
-    (Object.keys(by).length?'\n\n✅ งานที่ต้องทำต่อ\n'+Object.entries(by).map(([w,l])=>`${w}\n`+l.map(x=>'  • '+x).join('\n')).join('\n'):'')+
-    (todo.length?'\n\n⏳ ยังไม่ได้คุย\n'+todo.map(i=>'• '+i.t).join('\n'):'')+
-    (D.park.length?'\n\n🅿️ เก็บไว้คุยรอบหน้า\n'+D.park.map(p=>'• '+p).join('\n'):'');
-}
-
-function historyPicker(D){
-  if(!MEETING_LIST) return `<button class="btn ghost sm" onclick="loadHistoryList()">ดูสรุปครั้งอื่น</button>`;
-  return `<select class="hist" onchange="pickHistory(this.value)">
-    ${MEETING_LIST.map(m=>`<option value="${m.date}" ${m.date===D.date?'selected':''}>${esc(formatDateLabel(m.date))} · ${m.talked}/${m.total} หัวข้อ${M&&m.meeting_id===M.meetingId?' (ปัจจุบัน)':''}</option>`).join('')}
-  </select>`;
-}
-
-function recapView(){
-  const D=recapData();
-  const T=talked(D), todo=D.items.filter(i=>i.st==='todo');
-  const head=`<div class="rhead"><h2 style="margin:0">สรุปการประชุม</h2>${historyPicker(D)}</div>
-    <p class="sub">${esc(D.dateLabel)} · Week ${D.week}</p>`;
-
-  if(!T.length){
-    // ประชุมปัจจุบันยังไม่ได้เริ่ม → เปิดสรุปครั้งล่าสุดที่มีการคุยให้อัตโนมัติ
-    if(!R && !recapView._tried){ recapView._tried=true; autoLastRecap(); }
-    return head+'<div class="card" style="padding:18px"><b>ยังไม่มีหัวข้อที่คุยในประชุมนี้</b><p class="sub" style="margin:4px 0 0">สรุปจะขึ้นหลังกด ปิดหัวข้อ หรือ ยกไปสัปดาห์หน้า ในหน้า "ประชุม" — หรือเลือกดูสรุปครั้งก่อนจากเมนูด้านบน</p></div>';
-  }
-
-  const spent=D.items.reduce((a,i)=>a+(i.spent||0),0);
-  const nDone=T.filter(i=>i.st==='done').length, nMoved=T.length-nDone;
-  const allActs=[]; T.forEach(i=>itemActs(i).forEach(a=>allActs.push(Object.assign({topic:i.t},a))));
-  const by={}; allActs.forEach(a=>{const w=a.assignee||'ยังไม่ระบุคน';(by[w]=by[w]||[]).push(a);});
-
-  let n=0;
-  const topics=D.sessions.map(s=>{
-    const list=T.filter(i=>i.s===s.id);
-    if(!list.length) return '';
-    return `<div class="qsess">${esc(s.title)}</div>`+list.map(i=>{
-      n++;
-      const acts=itemActs(i);
-      return `<div class="rt">
-        <div class="rt-n">${n}</div>
-        <div class="rt-b">
-          <div class="rt-t">${esc(i.t)}</div>
-          <div class="rt-m"><span class="chip st-${i.st}">${ST_LABEL[i.st]}</span><span>${esc(ownLabel(i.own))}</span><span>${fmtMin(i.spent)}</span></div>
-          ${i.note?`<div class="rt-note">${esc(i.note.trim())}</div>`:''}
-          ${acts.map(a=>`<div class="prev-a">→ ${esc(a.action)}${a.assignee?` <span class="who">${esc(a.assignee)}</span>`:''}</div>`).join('')}
-        </div>
-      </div>`;
-    }).join('');
+function trackView(s) {
+  const c = mins(s.end) - mins(s.start), p = sum(s.id), b = Math.max(c, p);
+  const cells = of(s.id).map(i => {
+    const tiny = i.min / b < .1;
+    return `<button class="${i.n > 1 || i.carryFrom ? 'c' : ''}" style="width:${i.min / b * 100}%;${tiny ? 'padding:0' : ''}" data-a="open" data-id="${esc(i.id)}" title="${esc(i.t)} ${i.min} นาที" aria-label="${esc(i.t)}">${tiny ? '' : esc(i.t)}</button>`;
   }).join('');
-
-  return head+`
-  <div class="card stats">
-    <div><div class="big">${T.length}</div><div class="sub">หัวข้อที่คุย</div></div>
-    <div><div class="big">${nDone}</div><div class="sub">ปิดแล้ว</div></div>
-    <div><div class="big">${nMoved}</div><div class="sub">ต่อสัปดาห์หน้า</div></div>
-    <div><div class="big">${allActs.length}</div><div class="sub">งานที่ต้องทำต่อ</div></div>
-    <div><div class="big">${Math.round(spent/60)}</div><div class="sub">นาทีที่ใช้จริง</div></div>
-  </div>
-
-  <h2>หัวข้อที่คุย</h2>
-  <div class="card" style="padding:4px 14px 10px">${topics}</div>
-
-  ${Object.keys(by).length?`<h2>งานที่ต้องทำต่อ แยกตามคน</h2>
-  <p class="sub">ที่ยังไม่ปิด จะติดไปกับหัวข้อในวาระสัปดาห์หน้า</p>
-  <div class="card" style="padding:4px 14px 12px">
-    ${Object.entries(by).map(([w,l])=>`
-      <div class="person"><div class="avatar">${esc(w.slice(0,2))}</div>
-        <div style="flex:1"><div style="font-weight:600">${esc(w)}</div>
-        ${l.map(a=>`<div style="font-size:14px">• ${esc(a.action)} <span class="hint">— ${esc(a.topic)}</span></div>`).join('')}</div></div>`).join('')}
-  </div>`:''}
-
-  ${todo.length?`<h2>ยังไม่ได้คุย</h2><div class="card park" style="padding:6px 14px"><ul style="margin:0;padding:0">${todo.map(i=>`<li>${esc(i.t)}</li>`).join('')}</ul></div>`:''}
-  ${D.park.length?`<h2>Parking lot</h2><div class="card park" style="padding:6px 14px"><ul style="margin:0;padding:0">${D.park.map(p=>`<li>${esc(p)}</li>`).join('')}</ul></div>`:''}
-
-  <h2>ข้อความส่งเข้าไลน์กลุ่ม</h2>
-  <p class="sub">กดคัดลอกแล้ววางได้เลย</p>
-  <pre class="out">${esc(minutesText(D))}</pre>
-  <div class="acts" style="margin-top:12px">
-    <button class="btn o" onclick="copy(minutesText())">คัดลอกสรุป</button>
-    ${!R?'<button class="btn ghost" onclick="nextWeek()">สร้างวาระสัปดาห์หน้า</button>':''}
-  </div>`;
+  return `<div><div class="lab"><span><b>${s.name}</b> ${s.start}–${s.end}</span>
+    <span class="${p > c ? 'over' : ''}">${p > c ? 'เกิน ' + (p - c) : 'ว่าง ' + (c - p)} นาที</span></div><div class="track">${cells}</div></div>`;
 }
 
-function loadHistoryList(){
-  return callRead_('listMeetings',{}).then(function(d){
-    MEETING_LIST=d.meetings||[];
-    if(TAB==='recap') render();
-    return MEETING_LIST;
-  }).catch(function(){ toast('โหลดรายการประชุมไม่สำเร็จ'); return []; });
-}
-function pickHistory(date){
-  if(M&&date===M.date){ R=null; render(); return; }
-  $('#recap').innerHTML='<p class="sub" style="padding:40px 0">กำลังโหลดสรุป…</p>';
-  callRead_('getMeeting',{date:date}).then(function(data){
-    if(!data.meeting){ toast('ไม่พบประชุมนี้'); R=null; render(); return; }
-    R=buildState(data,date);
-    render();
-  }).catch(function(err){ toast('โหลดไม่สำเร็จ: '+String(err).slice(0,60)); R=null; render(); });
-}
-function autoLastRecap(){
-  loadHistoryList().then(function(list){
-    const last=list.find(m=>m.talked>0&&(!M||m.meeting_id!==M.meetingId));
-    if(last) pickHistory(last.date);
-  });
+// บริบทจากครั้งก่อน ติ๊กงานที่เสร็จแล้วได้ตรงนี้เลย
+function prevView(i) {
+  if (!i.prevNote && !i.prevActs.length) return '';
+  return `<div class="prev"><b>ครั้งก่อน</b>${esc(i.prevNote)}${i.prevActs.map(a =>
+    `<label class="pa"><input type="checkbox" data-c="act" data-id="${esc(a.id)}"><span>${esc(a.a)} <span class="who">${esc(a.w)}</span></span></label>`).join('')}</div>`;
 }
 
-// เสาร์ถัดไปหลังวันที่ของประชุมปัจจุบัน (ไม่ใช่ +7 วันตรง ๆ)
-function nextSaturdayAfter(dateStr) {
-  var parts = dateStr.split('-');
-  var d = new Date(+parts[0], +parts[1]-1, +parts[2]);
-  d.setDate(d.getDate() + 1);
-  while (d.getDay() !== 6) d.setDate(d.getDate() + 1);
-  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
+function rowView(i) {
+  const id = esc(i.id), opened = OPEN === i.id;
+  const tag = i.n > 2 ? ` <b>อยู่ในวาระครั้งที่ ${i.n}</b>` : i.carryFrom ? ' ยกมา' : '';
+  const st = i.st === 'done' ? ' จบแล้ว' : i.st === 'moved' ? ' คุยต่อครั้งหน้า' : '';
+  const more = !opened ? '' : `<div class="more">
+      <input data-f="t" data-id="${id}" value="${esc(i.t)}" aria-label="ชื่อเรื่อง">
+      <select data-f="own" data-id="${id}" aria-label="เจ้าของเรื่อง">${options(OWNERS, i.own)}</select>
+      <textarea data-f="note" data-id="${id}" placeholder="โน้ตเตรียมไว้ จะขึ้นให้ตอนประชุม" aria-label="โน้ต">${esc(i.note)}</textarea>
+      ${prevView(i)}
+      <div class="mrow">
+        <button class="pill" data-a="mv" data-v="-1" data-id="${id}">เลื่อนขึ้น</button>
+        <button class="pill" data-a="mv" data-v="1" data-id="${id}">เลื่อนลง</button>
+        <button class="pill" data-a="sw" data-id="${id}">ย้ายไป${i.s === 'am' ? 'บ่าย' : 'เช้า'}</button>
+        <button class="pill" data-a="del" data-id="${id}">ลบ</button>
+      </div></div>`;
+  return `<li class="it" draggable="true" data-id="${id}"><div class="itr">
+      <span class="grip" aria-hidden="true">⠿</span><span class="tm">${at(i)}</span>
+      <button class="ttl" data-a="open" data-id="${id}" aria-expanded="${opened}">${esc(i.t)}<small>${esc(own(i.own))}${tag}${st}</small></button>
+      <div class="mn"><button data-a="min" data-id="${id}" data-v="-5" aria-label="ลด 5 นาที">−</button><span>${i.min}</span><button data-a="min" data-id="${id}" data-v="5" aria-label="เพิ่ม 5 นาที">+</button></div>
+    </div>${more}</li>`;
 }
 
-function nextWeek(){
-  if(!M) return;
-  // เปิดประชุมเก่าอยู่ก็ต้องได้เสาร์ข้างหน้า ไม่ใช่เสาร์ที่ผ่านไปแล้ว
-  const nextDate = nextSaturdayAfter(M.date > todayStr() ? M.date : todayStr());
-  const nextWeekNo = M.week + 1;
-  call('createMeeting',{date:nextDate,week_no:nextWeekNo,theme:''})
-    .then(function(){go('plan');loadMeeting(nextDate);})
-    .catch(function(err){
-      if (err.badResponse) {
-        call('getUpcoming', { today: nextDate })
-          .then(function(data) {
-            if (data.meeting && data.meeting.date === nextDate) {
-              go('plan'); loadMeeting(nextDate);
-            } else {
-              toast('สร้างไม่สำเร็จ: '+(String(err)||'').slice(0,60));
-            }
-          })
-          .catch(function() {
-            toast('สร้างไม่สำเร็จ: '+(String(err)||'').slice(0,60));
-          });
-      } else {
-        toast('สร้างไม่สำเร็จ: '+(String(err)||'').slice(0,60));
-      }
-    });
+function hintView() {
+  if (!DRAFT.trim()) {
+    const left = REG.map((r, n) => [r, n]).filter(([r]) => !M.items.some(i => i.t === r[0]));
+    return left.length ? 'เรื่องประจำ ' + left.map(([r, n]) => `<button class="pill" data-a="reg" data-v="${n}">+ ${esc(r[0])}</button>`).join('') : '';
+  }
+  const p = parse(DRAFT);
+  return `จะเพิ่มเป็น <strong>${esc(p.t || '…')}</strong> <span class="tag">${p.min} นาที</span><span class="tag">${esc(own(p.own))}</span><span class="tag">${ses(p.s).name}</span>`;
 }
 
-/* ================= TASKS (งานค้างทุกสัปดาห์) ================= */
-var TASKS = null, TASK_FILTER = '';
-function loadTasks(){
-  $('#tasks').innerHTML='<p class="sub" style="padding:40px 0">กำลังโหลดงานค้าง…</p>';
-  callRead_('listActions',{}).then(function(d){ TASKS=d; if(TAB==='tasks')render(); })
-    .catch(function(err){ $('#tasks').innerHTML='<div class="card" style="padding:18px;margin-top:24px"><b style="color:var(--red)">โหลดงานค้างไม่สำเร็จ</b><p class="sub">'+esc(String(err))+'</p><button class="btn ghost sm" onclick="loadTasks()">ลองใหม่</button></div>'; });
-}
-function daysSince(d){
-  if(!d)return '';
-  const p=d.split('-'), t=new Date(+p[0],+p[1]-1,+p[2]);
-  const n=Math.floor((Date.now()-t)/86400000);
-  return n<=0?'สัปดาห์นี้':n<7?n+' วันก่อน':Math.floor(n/7)+' สัปดาห์ก่อน';
-}
-function tasksView(){
-  if(!TASKS) return '<p class="sub" style="padding:40px 0">กำลังโหลดงานค้าง…</p>';
-  const open=TASKS.open, people={};
-  open.forEach(a=>{const w=a.assignee||'ยังไม่ระบุคน';people[w]=(people[w]||0)+1;});
-  const list=TASK_FILTER?open.filter(a=>(a.assignee||'ยังไม่ระบุคน')===TASK_FILTER):open;
-  const by={}; list.forEach(a=>{const w=a.assignee||'ยังไม่ระบุคน';(by[w]=by[w]||[]).push(a);});
-  return `
-  <div class="rhead"><h2 style="margin:0">งานค้างทุกสัปดาห์</h2>
-    <button class="btn ghost sm" onclick="loadTasks()">รีเฟรช</button></div>
-  <p class="sub">ติ๊กเมื่อทำเสร็จ งานที่ติ๊กแล้วจะไม่เด้งขึ้นวาระสัปดาห์หน้า</p>
-  <div class="filters">
-    <button class="fchip ${!TASK_FILTER?'on':''}" onclick="TASK_FILTER='';render()">ทั้งหมด <b>${open.length}</b></button>
-    ${Object.entries(people).map(([w,n])=>`<button class="fchip ${TASK_FILTER===w?'on':''}" data-w="${esc(w)}" onclick="TASK_FILTER=this.dataset.w;render()">${esc(w)} <b>${n}</b></button>`).join('')}
-  </div>
-  ${list.length?Object.entries(by).map(([w,l])=>`
-    <div class="card tgroup">
-      <div class="tg-h">${esc(w)} <span class="hint">${l.length} งาน</span></div>
-      ${l.map(a=>`<label class="task">
-        <input type="checkbox" onchange="tickTask('${a.action_id}',this)">
-        <span class="tk-b"><span class="tk-a">${esc(a.action)}</span>
-        <span class="tk-m">${a.topic?esc(a.topic)+' · ':''}${esc(daysSince(a.meeting_date))}</span></span>
-      </label>`).join('')}
-    </div>`).join('')
-  :'<div class="card" style="padding:18px"><b>ไม่มีงานค้าง</b><p class="sub" style="margin:4px 0 0">ทุกงานปิดครบแล้ว</p></div>'}
+// งานนี้โชว์อยู่กับหัวข้อในวาระนี้แล้วหรือยัง
+const inAgenda = id => M.items.some(i => i.carryFrom === id || i.prevActs.some(a => a.id === id) || i.acts.some(a => a.id === id));
 
-  ${TASKS.closed.length?`<h2>ปิดไปใน 14 วันล่าสุด</h2>
-  <div class="card tgroup">
-    ${TASKS.closed.map(a=>`<div class="task done">
-      <span class="tk-b"><span class="tk-a">${esc(a.action)}</span>
-      <span class="tk-m">${esc(a.assignee||'ยังไม่ระบุคน')}${a.topic?' · '+esc(a.topic):''}</span></span>
-      <button class="btn ghost sm" onclick="reopenTask('${a.action_id}')">เปิดคืน</button>
-    </div>`).join('')}
-  </div>`:''}`;
-}
-function tickTask(id,el){
-  el.disabled=true; el.closest('.task').classList.add('closing');
-  call('closeAction',{action_id:id}).then(function(){
-    const k=TASKS.open.findIndex(a=>a.action_id===id);
-    if(k>=0){const a=TASKS.open.splice(k,1)[0];a.closed_at=todayStr();TASKS.closed.unshift(a);}
-    if(TASK_FILTER&&!TASKS.open.some(a=>(a.assignee||'ยังไม่ระบุคน')===TASK_FILTER))TASK_FILTER='';
-    toast('ปิดงานแล้ว'); render();
-  }).catch(function(){ el.disabled=false; el.checked=false; el.closest('.task').classList.remove('closing'); toast('ปิดงานไม่สำเร็จ ลองใหม่อีกครั้ง'); });
-}
-function reopenTask(id){
-  call('reopenAction',{action_id:id}).then(function(){
-    const k=TASKS.closed.findIndex(a=>a.action_id===id);
-    if(k>=0){const a=TASKS.closed.splice(k,1)[0];a.closed_at='';TASKS.open.push(a);}
-    toast('เปิดงานคืนแล้ว'); render();
-  }).catch(function(){ toast('เปิดคืนไม่สำเร็จ'); });
+function poolView() {
+  const loose = M.loose.map(p => `<div class="p"><strong>${esc(p.topic)}</strong><small>จากวันที่ ${shortDate(p.date)} ${p.status === 'moved' ? 'บอกว่าจะคุยต่อ' : 'ยังไม่ได้คุย'}</small>
+      <div class="mrow"><button class="pill" data-a="pull" data-id="${esc(p.item_id)}">ใส่วาระ</button><button class="pill" data-a="drop" data-id="${esc(p.item_id)}">จบแล้ว</button></div></div>`).join('');
+  let tasks = '<p class="empty">กำลังโหลดงาน</p>';
+  if (TASKS && TASKS.failed) tasks = '<p class="empty">โหลดงานไม่สำเร็จ</p><button class="pill" data-a="tasks">ลองใหม่</button>';
+  else if (TASKS) {
+    const by = {};
+    TASKS.open.forEach(a => (by[a.assignee || NOBODY] = by[a.assignee || NOBODY] || []).push(a));
+    tasks = Object.entries(by).map(([w, l]) => `<h3>${esc(w)} ${l.length} งาน</h3>` + l.map((a, k) => {
+      const id = esc(a.action_id);
+      return `<div class="tk"><input type="checkbox" id="k-${id}" data-c="task" data-id="${id}"><div><label for="k-${id}">${esc(a.action)}</label>
+        <small>${esc(a.topic)} ${ago(a.meeting_date)}</small>${inAgenda(a.action_id) ? '<small>อยู่ในวาระแล้ว</small>' : `<button class="lnk" data-a="task" data-id="${id}">ใส่วาระ</button>`}</div></div>`;
+    }).join('')).join('') || '<p class="empty">ไม่มีงานค้าง</p>';
+    if (TASKS.closed.length) tasks += `<details><summary>เสร็จใน 14 วันนี้ ${TASKS.closed.length} งาน</summary>${TASKS.closed.map(a =>
+      `<div class="p"><strong>${esc(a.action)}</strong><small>${esc(a.assignee || NOBODY)}</small><button class="lnk" data-a="reopen" data-id="${esc(a.action_id)}">ยังไม่เสร็จ เปิดคืน</button></div>`).join('')}</details>`;
+  }
+  return `<section class="pool">${loose ? `<div class="colh"><h2>เรื่องตกหล่น</h2><span>${M.loose.length} เรื่อง</span></div>${loose}<br>` : ''}
+    <div class="colh"><h2>งานค้าง</h2><span>ติ๊กเมื่อเสร็จ</span></div>${tasks}</section>`;
 }
 
-/* ================= RESCHEDULE ================= */
-function editDate() {
-  var el = $('#hmeta');
-  el.innerHTML = '<input type="date" id="date-pick" value="' + M.date +
-    '" style="font-size:13px;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:#fff" ' +
-    'onchange="applyReschedule(this.value)" onblur="if(!_rescheduling)render()">';
-  document.getElementById('date-pick').focus();
+const allDone = () => M.items.length > 0 && M.items.every(i => i.st !== 'todo');
+
+function planView() {
+  const total = M.sessions.reduce((a, s) => a + sum(s.id), 0), over = allDone() || daysTo(M.date) < 0;
+  const col = s => `<section><div class="colh"><h2>${s.name}</h2><span>${esc(s.desc)}</span></div><ul class="list" data-s="${s.id}">${of(s.id).map(rowView).join('') || '<li class="empty">ยังไม่มีเรื่อง พิมพ์ด้านบนหรือลากมาวางที่นี่</li>'}</ul></section>`;
+  return `<div class="hero"><div class="in"><div class="hrow">
+      <div><h1><button class="dh" data-a="when" data-v="move" title="กดเพื่อเลื่อนวันประชุม">${longDate(M.date)}</button></h1>
+        <p>${allDone() ? 'ประชุมนี้คุยครบแล้ว' : until(M.date) + ` มี ${M.items.length} เรื่อง รวม ${total} นาที`}</p></div>
+      <div class="go"><button class="btn ${over ? 'amber' : 'line'}" data-a="when" data-v="next">นัดครั้งหน้า</button>
+        <button class="btn line" data-a="share">คัดลอกวาระส่งไลน์</button>
+        ${allDone() ? '<button class="btn line" data-a="tab" data-v="recap">ดูสรุป</button>' : `<button class="btn ${over ? 'line' : 'amber'}" data-a="start">${M.items.some(i => i.st !== 'todo') ? 'ประชุมต่อ' : 'เริ่มประชุม'}</button>`}</div>
+    </div><div class="day">${M.sessions.map(trackView).join('<div class="lunch">พัก</div>')}</div></div></div>
+    <div class="add"><div class="in"><div class="addrow">
+      <input id="nq" value="${esc(DRAFT)}" autocomplete="off" placeholder="พิมพ์เรื่องแล้วกด Enter เช่น  เคลมป้าย 10 นาที @เฟิร์น" aria-label="เพิ่มเรื่อง">
+      <div class="seg" role="group" aria-label="ช่วง">${M.sessions.map(s => `<button data-a="ses" data-v="${s.id}" aria-pressed="${SES === s.id}">${s.name}</button>`).join('')}</div>
+    </div><div class="under" id="hint">${hintView()}</div></div></div>
+    <div class="in plan">${M.sessions.map(col).join('')}${poolView()}</div>`;
 }
 
-var _rescheduling = false;
-function applyReschedule(newDate) {
-  if (!newDate || newDate === M.date) { render(); return; }
-  _rescheduling = true;
-  call('rescheduleMeeting', { meeting_id: M.meetingId, new_date: newDate })
-    .then(function() {
-      _rescheduling = false;
-      go('plan');
-      loadMeeting(newDate);
-    })
-    .catch(function(err) {
-      _rescheduling = false;
-      toast('เลื่อนวันไม่สำเร็จ: ' + (String(err)||'').slice(0,60));
-      render();
-    });
+const agendaText = () => 'วาระประชุมทีม DSR ' + longDate(M.date) + '\n' +
+  M.sessions.filter(s => of(s.id).length).map(s => `\n${s.name} ${s.start}\n` + of(s.id).map(i => `${at(i)} ${i.t} (${own(i.own)})`).join('\n')).join('\n') +
+  '\n\nใครมีเรื่องเพิ่ม ตอบในไลน์ก่อนวันศุกร์ 17:00';
+
+/* =====================================================================
+   ประชุม
+   ===================================================================== */
+const LAMP = '<svg viewBox="0 0 34 22" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M7 9h13l3 3 8-5M7 9v9h13l8-9M10 9V5M7 5h6M7 11l-5-2v4l5 2"/><path d="M32 13.5c1.2 1.8.9 3.2 0 3.2s-1.2-1.4 0-3.2z" fill="currentColor" stroke="none"/></svg>';
+
+function faceView(i) {
+  const left = i.min * 60 - secNow();
+  return `<p>${left >= 0 ? 'เหลือเวลา' : 'เกินเวลา'}</p><div class="clk">${[...ms(Math.abs(left))].map(c => `<i class="${c === ':' ? 'co' : ''}">${c}</i>`).join('')}</div><p>ตั้งไว้ ${i.min} นาที</p>`;
+}
+function paceText() {
+  if (!RUN.id) return '';
+  const cur = get(RUN.id), done = M.items.filter(i => i.st !== 'todo' && i !== cur);
+  const plan = done.reduce((a, i) => a + i.min * 60, 0) + (cur ? Math.min(cur.min * 60, secNow()) : 0);
+  const used = done.reduce((a, i) => a + (i.spent || i.min * 60), 0) + secNow(), d = Math.round((used - plan) / 60);
+  return !done.length && d < 1 ? '' : d >= 1 ? `ช้ากว่าแผน ${d} นาที` : d <= -1 ? `เร็วกว่าแผน ${-d} นาที` : 'ตรงตามแผน';
 }
 
-/* ================= CACHE (stale-while-revalidate) ================= */
-var _CACHE_KEY = 'nco_weekly_cache';
-var _CACHE_TTL = 7 * 24 * 60 * 60 * 1000;
+function runView() {
+  const i = get(RUN.id), q = seq();
+  if (!i) return '<div class="center"><h1>ยังไม่มีเรื่องในวาระ</h1><p>เพิ่มเรื่องในหน้าเตรียมก่อน</p><button class="btn amber" data-a="tab" data-v="plan">ไปหน้าเตรียม</button></div>';
+  const label = x => x === i ? 'กำลังคุย' : x.st === 'done' ? 'จบแล้ว' : x.st === 'moved' ? 'ครั้งหน้า' : at(x);
+  return `<div class="run">
+    <section class="tank" id="tank"><div class="glass"><canvas id="oil" aria-hidden="true"></canvas>
+      <div class="lay" id="la"></div><div class="lay b" id="lb" aria-hidden="true"></div>
+      <div class="lamp">${LAMP}<span id="lt"></span></div></div>
+      <div class="tb"><button class="btn amber" data-a="tog">${RUN.on ? 'พัก' : RUN.base ? 'เดินต่อ' : 'เริ่มจับเวลา'}</button>
+        <button class="btn line" data-a="bump">เติม 5 นาที</button>
+        <button class="btn line" data-a="full">${document.body.classList.contains('full') ? 'ออกจากเต็มจอ' : 'เต็มจอ'}</button>
+        <button class="btn line" data-a="fx">เอฟเฟกต์ ${FX.isOn() ? 'เปิด' : 'ปิด'}</button></div></section>
+    <section class="work">
+      <div><h1>${esc(i.t)}</h1><p class="ab">เรื่องที่ ${q.indexOf(i) + 1} จาก ${q.length} เจ้าของเรื่อง ${esc(own(i.own))} <span class="tag" id="pace">${paceText()}</span></p></div>
+      ${prevView(i)}
+      <div><label for="nt">ตกลงกันว่าอะไร</label>
+        <div class="names">${TEAM.map(n => `<button class="pill" data-a="nm" data-v="${esc(n)}">${esc(n)}</button>`).join('')}<button class="pill dice" data-a="dice">สุ่มคนพูด</button></div>
+        <textarea id="nt" data-f="note" data-id="${esc(i.id)}" placeholder="กดชื่อด้านบนเพื่อขึ้นหัวข้อย่อยของแต่ละคน">${esc(i.note)}</textarea></div>
+      <div><label for="na">ใครต้องทำอะไรต่อ</label>
+        <ul class="acts">${i.acts.map(a => `<li>${esc(a.a)}<b>${esc(a.w || NOBODY)}</b><button data-a="xa" data-id="${esc(a.id)}" aria-label="ลบงานนี้">×</button></li>`).join('')}</ul>
+        <div class="na"><input id="na" value="${esc(NA)}" autocomplete="off" placeholder="พิมพ์งาน แล้วกด Enter เพิ่มได้หลายงาน"><select id="naw" aria-label="คนรับงาน">${options(PEOPLE.map(p => [p, p]), NAW)}</select><button class="btn line" data-a="na">เพิ่มงาน</button></div></div>
+      <div class="fin"><button class="btn amber" data-a="fin" data-v="done">จบเรื่องนี้</button><button class="btn line" data-a="fin" data-v="moved">คุยต่อครั้งหน้า</button></div>
+      <p class="kbd">Ctrl + Enter จบเรื่องแล้วไปเรื่องถัดไป</p>
+      <div class="q"><h2 class="sec">วาระวันนี้</h2>
+        <ol>${q.map(x => `<li><button class="${x === i ? 'now' : x.st !== 'todo' ? 'fini' : ''}" data-a="jump" data-id="${esc(x.id)}"><em>${label(x)}</em>${esc(x.t)}</button></li>`).join('')}</ol>
+        <div class="na" style="margin-top:14px"><input id="ins" autocomplete="off" placeholder="มีเรื่องแทรก พิมพ์แล้วกด Enter" aria-label="เรื่องแทรก"><button class="btn line" data-a="park">พักไว้คุยท้ายประชุม</button></div>
+        ${M.parks.length ? `<p class="kbd" style="margin-top:12px">พักไว้คุยท้ายประชุม</p><ul class="parks">${M.parks.map(p => `<li>${esc(p)}</li>`).join('')}</ul>` : ''}</div>
+    </section></div>`;
+}
 
-function _saveCache(data) {
+function paintClock() {
+  const i = M && get(RUN.id), tank = $('#tank');
+  if (!i || !tank) return;
+  const sec = secNow(), left = i.min * 60 - sec, face = faceView(i);
+  $('#la').innerHTML = $('#lb').innerHTML = face;
+  Oil.set(i.min * 60, sec, RUN.on);
+  tank.classList.toggle('last', FX.live() && RUN.on && left <= 60 && left >= 0);
+  $('#lt').textContent = left < 0 ? 'น้ำมันหมดถัง' : 'น้ำมันใกล้หมด';
+  $('#pace').textContent = paceText();
+}
+setInterval(() => { if (RUN.on && TAB === 'run') paintClock(); }, 1000);
+
+/* ตัวจับเวลาอิงนาฬิกาจริง สลับแท็บหรือรีเฟรชแล้วเวลาไม่หาย */
+function saveRun() { store.set(RUN_KEY, RUN.id && M ? { mid: M.mid, id: RUN.id, sec: secNow(), on: RUN.on, ts: Date.now(), na: NA, naw: NAW } : null); }
+function setClock(sec, on) { RUN.base = sec; RUN.on = on; RUN.t0 = Date.now(); saveRun(); }
+function restoreRun() {
+  RUN.id = ''; RUN.base = 0; RUN.on = false;
+  const r = store.get(RUN_KEY), i = r && r.mid === M.mid && get(r.id);
+  if (!i || i.st !== 'todo' || Date.now() - r.ts > 12 * 3600e3) return;
+  RUN.id = i.id; NA = r.na || ''; NAW = r.naw || NAW;
+  setClock(r.sec + (r.on ? Math.floor((Date.now() - r.ts) / 1000) : 0), r.on);
+}
+
+function addAct() {
+  const i = get(RUN.id); let a = NA.trim(), w = NAW;
+  if (!i || !a) return;
+  a = a.replace(/@(\S+)/, (m, n) => { w = PEOPLE.find(p => p.startsWith(n)) || n; return ''; }).replace(/\s+/g, ' ').trim();
+  if (!a) return;
+  const x = { id: newId('A'), a, w };
+  i.acts.push(x); NA = ''; saveRun();
+  if (TASKS) TASKS = null;
+  flush(); enqueue('closeItem', { meeting_id: M.mid, item_id: i.id, action: a, assignee: w, action_id: x.id });
+}
+
+function startMeeting() {
+  if (FX.isBusy()) return;
+  const n = seq().find(i => i.st === 'todo');
+  if (!n) { TAB = M.items.length ? 'recap' : 'run'; return draw(); }
+  const cur = get(RUN.id), first = M.items.every(i => i.st === 'todo') && !secNow();
+  if (!cur || cur.st !== 'todo') { RUN.id = n.id; setClock(n.spent || 0, false); }
+  const show = () => { TAB = 'run'; if (!RUN.on) setClock(secNow(), true); Oil.empty(); draw(); Oil.pour(); scrollTo(0, 0); };
+  first ? FX.sweep('เริ่มประชุม ' + longDate(M.date), get(RUN.id).t, show) : show();
+}
+
+function finish(st) {
+  const i = get(RUN.id);
+  if (!i || FX.isBusy() || !LIVE) return;
+  addAct();
+  i.note = i.note.split('\n').filter(l => !TEAM.some(n => l.trim() === n + ':')).join('\n');   // ตัดชื่อที่กดไว้แต่ไม่ได้จด
+  i.st = st; i.spent = secNow(); DREW = []; TASKS = null;
+  flush();
+  enqueue('closeItem', { meeting_id: M.mid, item_id: i.id, status: st, actual_sec: i.spent, note: i.note });
+  if (st === 'done') { const b = $('.fin .amber').getBoundingClientRect(); FX.burst(b.x + b.width / 2, b.y, 46); }
+  const S = seq(), k = S.indexOf(i), n = S.slice(k + 1).concat(S.slice(0, k)).find(x => x.st === 'todo');
+  RUN.id = n ? n.id : ''; setClock(n ? n.spent : 0, false);
+  if (n) FX.sweep('เรื่องถัดไป', n.t, () => { setClock(n.spent, true); Oil.empty(); draw(); Oil.pour(); scrollTo(0, 0); });
+  else FX.sweep('ครบทุกเรื่องแล้ว', 'ขอบคุณทุกคน', () => { TAB = 'recap'; R = null; fullscreen(false); draw(); scrollTo(0, 0); }, FX.rain);
+}
+
+function fullscreen(on) {
+  document.body.classList.toggle('full', on);
   try {
-    localStorage.setItem(_CACHE_KEY, JSON.stringify({ ts: Date.now(), data: data }));
+    if (on && !document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+    if (!on && document.fullscreenElement) document.exitFullscreen().catch(() => {});
   } catch (e) {}
 }
+document.addEventListener('fullscreenchange', () => {
+  if (!document.fullscreenElement && document.body.classList.contains('full')) { document.body.classList.remove('full'); draw(); }
+});
 
-function _loadCache() {
-  try {
-    var raw = localStorage.getItem(_CACHE_KEY);
-    if (!raw) return null;
-    var c = JSON.parse(raw);
-    if (!c || !c.ts || !c.data || !c.data.meeting) return null;
-    if (Date.now() - c.ts > _CACHE_TTL) { localStorage.removeItem(_CACHE_KEY); return null; }
-    return c;
-  } catch (e) { return null; }
-}
-
-function _cacheMeta(ts) {
-  var d = new Date(ts);
-  return pad(d.getHours()) + ':' + pad(d.getMinutes());
-}
-
-/* ================= boot + data mapping ================= */
-function todayStr() {
-  var d = new Date();
-  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
-}
-
-function nextSaturday() {
-  var d = new Date();
-  var diff = (6 - d.getDay() + 7) % 7;
-  d.setDate(d.getDate() + diff);
-  return d.getFullYear() + '-' + String(d.getMonth()+1).padStart(2,'0') + '-' + String(d.getDate()).padStart(2,'0');
-}
-
-function formatDateLabel(dateStr) {
-  var days = ['อาทิตย์','จันทร์','อังคาร','พุธ','พฤหัส','ศุกร์','เสาร์'];
-  var months = ['มกราคม','กุมภาพันธ์','มีนาคม','เมษายน','พฤษภาคม','มิถุนายน','กรกฎาคม','สิงหาคม','กันยายน','ตุลาคม','พฤศจิกายน','ธันวาคม'];
-  var parts = dateStr.split('-');
-  var d = new Date(+parts[0], +parts[1] - 1, +parts[2]);
-  return days[d.getDay()] + 'ที่ ' + d.getDate() + ' ' + months[d.getMonth()] + ' ' + d.getFullYear();
-}
-
-function isoWeek(dateStr) {
-  var parts = dateStr.split('-');
-  var d = new Date(+parts[0], +parts[1] - 1, +parts[2]);
-  var jan4 = new Date(d.getFullYear(), 0, 4);
-  var start = new Date(jan4.getTime() - ((jan4.getDay() + 6) % 7) * 86400000);
-  return Math.floor((d - start) / (7 * 86400000)) + 1;
-}
-
-function mapData(data, date) {
-  M = buildState(data, date);
-  SEQ = M.items.length;
-  R = null; recapView._tried = false;
-  restoreRun_();
-}
-
-// แปลง payload จาก API เป็น state ของหน้าเว็บ — ไม่แตะตัวแปร global
-function buildState(data, date) {
-  var meeting = data.meeting;
-  var actsByItem = {};
-  (data.actions || []).forEach(function(a) {
-    (actsByItem[a.item_id] = actsByItem[a.item_id] || []).push({ action: a.action, assignee: a.assignee });
-  });
-  var S = {
-    meetingId: meeting.meeting_id,
-    date: date,
-    dateLabel: formatDateLabel(date),
-    week: +meeting.week_no || 0,
-    theme: meeting.theme || '',
-    isPast: !!data.isPast,
-    sessions: data.sessions.slice().sort(function(a, b) { return (+a.seq || 0) - (+b.seq || 0); }).map(function(r) {
-      return {
-        id: r.session_id.split('-').pop(),
-        seq: +r.seq || 1,
-        title: r.title,
-        start: r.start_time,
-        end: r.end_time
-      };
-    }),
-    items: [],
-    park: data.parking.map(function(r) { return r.text; }),
-    lastActions: data.openActions.map(function(r) {
-      return { id: r.action_id, act: r.action, who: r.assignee, done: r.done === 'TRUE' };
-    })
+// สุ่มคนพูด ไม่ซ้ำคนเดิมจนกว่าจะครบทีม
+function roll() {
+  let left = TEAM.filter(n => !DREW.includes(n));
+  if (!left.length) { DREW = []; left = TEAM; }
+  const win = left[Math.random() * left.length | 0], d = $('#dlg');
+  DREW.push(win);
+  d.innerHTML = `<div class="spin"><p>ใครพูดก่อน</p><b>${esc(win)}</b><p>&nbsp;</p></div>`; d.showModal();
+  const b = d.querySelector('b'); let k = 0;
+  const land = () => {
+    b.textContent = win; d.firstElementChild.classList.add('hit');
+    d.querySelector('p:last-child').textContent = DREW.length < TEAM.length ? `เหลืออีก ${TEAM.length - DREW.length} คน` : 'ครบทุกคนแล้ว';
+    FX.burst(innerWidth / 2, innerHeight / 2, 70);
+    setTimeout(() => { if (d.open && d.querySelector('.spin')) { d.close(); act('nm', win); } }, 1500);
   };
-  // เรียงตาม session แล้วตาม seq — ชีตเรียงตามเวลาที่เขียน ไม่ใช่ลำดับวาระ
-  var sessOrder = {};
-  S.sessions.forEach(function(s, k) { sessOrder[s.id] = k; });
-  var rows = data.items.slice().sort(function(a, b) {
-    var sa = sessOrder[String(a.session_id).split('-').pop()] || 0;
-    var sb = sessOrder[String(b.session_id).split('-').pop()] || 0;
-    return sa - sb || (+a.seq || 0) - (+b.seq || 0);
+  const step = () => { if (!d.open) return; b.textContent = TEAM[k % TEAM.length]; ++k < 22 ? setTimeout(step, 45 + k * k * .55) : land(); };
+  FX.live() ? step() : land();
+}
+
+/* =====================================================================
+   สรุป
+   ===================================================================== */
+const talked = D => seq(D).filter(i => i.st !== 'todo');
+function byPerson(l) { const o = {}; l.forEach(i => i.acts.forEach(a => (o[a.w || NOBODY] = o[a.w || NOBODY] || []).push({ a: a.a, t: i.t }))); return Object.entries(o); }
+
+function recapText(D) {
+  const T = talked(D), N = seq(D).filter(i => i.st === 'todo'), P = byPerson(T);
+  return `สรุปประชุมทีม DSR ${longDate(D.date)}\n` +
+    (P.length ? '\nใครต้องทำอะไร\n' + P.map(([w, l]) => w + '\n' + l.map(x => '  • ' + x.a).join('\n')).join('\n') + '\n' : '') +
+    '\nเรื่องที่คุย\n' + T.map((i, n) => `${n + 1}. ${i.t}${i.st === 'moved' ? ' (คุยต่อครั้งหน้า)' : ''}${i.note.trim() ? '\n   ' + i.note.trim().replace(/\n/g, '\n   ') : ''}`).join('\n') +
+    (N.length ? '\n\nยังไม่ได้คุย\n' + N.map(i => '• ' + i.t).join('\n') : '') +
+    (D.parks.length ? '\n\nพักไว้คุยทีหลัง\n' + D.parks.map(p => '• ' + p).join('\n') : '');
+}
+
+function historyView(D) {
+  const L = (LIST || []).filter(m => m.talked > 0 && m.meeting_id !== M.mid), top = L.slice(0, 5), old = L.slice(5);
+  const pill = (date, txt) => `<button class="pill" data-a="rec" data-v="${esc(date)}" aria-pressed="${D.date === date}">${txt}</button>`;
+  return `<div class="sw">${pill(M.date, shortDate(M.date) + ' (ครั้งนี้)')}${top.map(m => pill(m.date, shortDate(m.date))).join('')}
+    ${old.length ? `<select data-c="rec" aria-label="ครั้งก่อนหน้านี้"><option value="">ก่อนหน้านี้</option>${old.map(m => `<option value="${esc(m.date)}" ${D.date === m.date ? 'selected' : ''}>${longDate(m.date)}</option>`).join('')}</select>` : ''}</div>`;
+}
+
+function recapView() {
+  const D = R || M, T = talked(D), P = byPerson(T), moved = T.filter(i => i.st === 'moved').length;
+  if (!T.length) return `<div class="in rec"><div>${historyView(D)}<h1>ยังไม่ได้เริ่มประชุมนี้</h1><p>สรุปจะขึ้นเองเมื่อจบเรื่องแรก เลือกวันด้านบนเพื่อดูครั้งก่อน</p><button class="btn amber" data-a="start">เริ่มประชุม</button></div></div>`;
+  const next = R ? '' : `<div class="next" style="margin-top:22px"><p><strong>นัดประชุมครั้งหน้าเลยไหม</strong>${carryText()}</p><button class="btn amber" data-a="when" data-v="next">เลือกวัน</button></div>`;
+  const people = P.length ? `<div class="ppl">${P.map(([w, l]) => `<div><h3>${esc(w)}</h3>${l.map(x => `<p>${esc(x.a)}<small>${esc(x.t)}</small></p>`).join('')}</div>`).join('')}</div>` : '<p class="empty">ไม่มีงานที่ต้องทำต่อ</p>';
+  const topics = T.map(i => `<div class="r"><div class="st ${i.st === 'moved' ? 'mv' : ''}">${i.st === 'moved' ? 'คุยต่อครั้งหน้า' : 'จบแล้ว'}<small>${Math.max(1, Math.round(i.spent / 60))} นาที</small></div>
+      <div><h3>${esc(i.t)}</h3>${i.note.trim() ? `<p>${esc(i.note.trim())}</p>` : ''}${i.acts.map(a => `<p class="na1">${esc(a.w || NOBODY)}: ${esc(a.a)}</p>`).join('')}</div></div>`).join('');
+  return `<div class="in rec"><div>${historyView(D)}
+      <h1><span class="nw">${longDate(D.date)}</span> <span class="nw">จบ ${T.length - moved} เรื่อง</span> <span class="nw">ค้าง ${moved} เรื่อง</span></h1>
+      ${next}<h2 class="sec" style="margin-top:28px">ใครต้องทำอะไร</h2>${people}
+      <h2 class="sec" style="margin-bottom:12px">เรื่องที่คุย</h2>${topics}</div>
+    <aside class="msg"><div class="bub">${esc(recapText(D))}</div><button class="btn amber" data-a="cp">คัดลอกส่งไลน์</button></aside></div>`;
+}
+
+function openRecap(date) {
+  if (date === M.date) { R = null; return draw(); }
+  toast('กำลังโหลดสรุป');
+  callRead_('getMeeting', { date }).then(d => { R = d.meeting ? buildState(d) : null; draw(); scrollTo(0, 0); }, () => toast('โหลดสรุปไม่สำเร็จ ลองอีกครั้ง'));
+}
+
+/* =====================================================================
+   เลือกวันประชุม
+   ===================================================================== */
+let DD = { mode: 'next', sel: '', busy: false, err: '' };
+// ตรงกับที่ API ยกให้: เรื่องที่ยังไม่ได้คุยจะยกไปก็ต่อเมื่อถึงวันประชุมแล้ว
+const carryN = () => M.items.filter(i => i.st === 'moved' || (i.st === 'todo' && daysTo(M.date) <= 0)).length;
+const carryText = () => carryN() ? `จะยก ${carryN()} เรื่องที่ค้างไปให้ พร้อมโน้ตครั้งนี้` : 'ไม่มีเรื่องค้างที่ต้องยกไป';
+
+function saturdays() {
+  const d = toDate(DD.mode === 'next' && M.date > today() ? M.date : today()), o = [];
+  if (DD.mode !== 'next') d.setDate(d.getDate() - 1);
+  while (o.length < 6) { d.setDate(d.getDate() + 1); if (d.getDay() === 6) o.push(iso(d)); }
+  return o;
+}
+function openDates(mode) {
+  DD = { mode, sel: '', busy: false, err: '' };
+  DD.sel = mode === 'move' ? M.date : saturdays().find(x => !HOL.includes(x)) || saturdays()[0];
+  drawDates(); $('#dlg').showModal();
+}
+function drawDates() {
+  const move = DD.mode === 'move', x = DD.sel;
+  const note = move ? 'เรื่องในวาระอยู่ครบ เปลี่ยนแค่วันที่' : DD.mode === 'new' ? 'วาระแรกของระบบ' : daysTo(M.date) > 0 ? 'ประชุมรอบนี้ยังไม่ถึง เรื่องที่ยังไม่ได้คุยจะอยู่กับรอบนี้ก่อน' : carryText();
+  $('#dlg').innerHTML = `<div class="dg"><h2>${move ? 'เลื่อนประชุมนี้ไปวันไหน' : 'ประชุมครั้งหน้าวันไหน'}</h2>
+    <div class="sat">${saturdays().map(k => { const d = toDate(k), h = HOL.includes(k); return `<button class="${h ? 'hol' : ''}" data-a="pick" data-v="${k}" aria-pressed="${k === x}"><small>เสาร์</small><b>${d.getDate()}</b><small>${MON[d.getMonth()]}</small>${h ? '<small>บริษัทหยุด</small>' : ''}</button>`; }).join('')}</div>
+    <label>หรือเลือกวันอื่น <input type="date" id="dpk" value="${x}"></label>
+    <p>${note}</p>${DD.err ? `<p class="over" role="alert">${esc(DD.err)}</p>` : ''}
+    <div class="mrow"><button class="btn line" data-a="cls">ยกเลิก</button><button class="btn amber" data-a="okd" ${DD.busy ? 'disabled' : ''}>${DD.busy ? 'กำลังบันทึก' : (move ? 'เลื่อนเป็น ' : 'สร้างวาระ ') + longDate(x)}</button></div></div>`;
+}
+function confirmDate() {
+  const x = DD.sel, move = DD.mode === 'move';
+  if (!x || DD.busy) return;
+  if (move && x === M.date) return $('#dlg').close();
+  DD.busy = true; DD.err = ''; drawDates();
+  const openIt = title => callRead_('getMeeting', { date: x }).then(d => {
+    if (!d.meeting) throw new Error('ยังไม่พบวาระวันที่เลือก ลองอีกครั้ง');
+    $('#dlg').close();
+    FX.sweep(title, longDate(x), () => { RUN.id = ''; if (!move) store.set(RUN_KEY, null); load(d); TAB = 'plan'; draw(); scrollTo(0, 0); });
   });
-  S.items = rows.map(function(r, idx) {
-    return {
-      id: idx + 1,
-      apiId: r.item_id || '',
-      carryFrom: r.carry_from || '',
-      s: String(r.session_id).split('-').pop(),
-      t: r.topic,
-      own: r.owner,
-      min: +(r.planned_min) || 15,
-      carry: !!r.carry_from,
-      note: r.note || '',
-      act: '', who: '',
-      acts: actsByItem[r.item_id] || [],
-      prevNote: r.prev_note || '',
-      prevActs: r.prev_actions || [],
-      spent: +(r.actual_sec) || 0,
-      st: r.status
-    };
-  });
-  return S;
+  const job = () => move ? call('rescheduleMeeting', { meeting_id: M.mid, new_date: x }) : call('createMeeting', { date: x, theme: '' });
+  (M ? drained() : Promise.resolve()).then(job).then(() => openIt(move ? 'เลื่อนประชุมแล้ว' : 'นัดครั้งหน้าแล้ว'), err => {
+    // สร้างไปแล้วแต่คำตอบหาย หรือมีวาระวันนั้นอยู่แล้ว → เปิดของที่มี
+    if (!move && (err.badResponse || /มีอยู่แล้ว/.test(err.message))) return openIt('เปิดวาระที่มีอยู่แล้ว');
+    throw err;
+  }).catch(err => { DD.busy = false; DD.err = 'ไม่สำเร็จ: ' + (err.message || err); if ($('#dlg').open) drawDates(); else toast(DD.err); });
 }
 
-function showLogin() {
-  $('#hmeta').textContent = '';
-  $('#plan').innerHTML =
-    '<div class="card" style="max-width:360px;margin:60px auto;padding:24px">' +
-    '<div class="brand" style="margin-bottom:16px">NICE <span>Weekly</span></div>' +
-    '<label for="pc">Passcode</label>' +
-    '<input class="f-in" id="pc" type="password" placeholder="กรอก passcode" style="margin:6px 0 14px" onkeydown="if(event.key===\'Enter\')login()">' +
-    '<button class="btn o" onclick="login()" style="width:100%">เข้าใช้งาน</button>' +
-    '<div id="lerr" class="hint" style="margin-top:8px;color:var(--red)"></div>' +
-    '</div>';
+/* =====================================================================
+   โหลดข้อมูล
+   ===================================================================== */
+function load(data) {
+  M = buildState(data); LIVE = true; R = null; OPEN = ''; SCREEN = '';
+  store.set(CACHE_KEY, { ts: Date.now(), data });
+  restoreRun(); TASKS = null;
+}
+function loadTasks() {
+  TASKS = null; loadTasks.busy = true;
+  callRead_('listActions', {}).then(d => { TASKS = d; }, () => { TASKS = { failed: true, open: [], closed: [] }; }).then(() => { loadTasks.busy = false; softDraw(); });
+}
+function loadList() {
+  LIST = [];
+  callRead_('listMeetings', {}).then(d => { LIST = d.meetings || []; softDraw(); }, () => { LIST = null; });
+}
+// วาดใหม่จากข้อมูลเบื้องหลัง โดยไม่แย่งช่องที่กำลังพิมพ์อยู่
+function softDraw() {
+  const a = document.activeElement;
+  if (TAB === 'run' || (a && $('#app').contains(a) && /INPUT|TEXTAREA|SELECT/.test(a.tagName) && a.type !== 'checkbox' && a.id !== 'nq')) return;
+  const nq = a && a.id === 'nq' ? [a.selectionStart, a.selectionEnd] : null;
+  draw();
+  if (nq && $('#nq')) { $('#nq').focus(); $('#nq').setSelectionRange(nq[0], nq[1]); }
 }
 
-function login() {
-  var t = document.getElementById('pc').value.trim();
-  if (!t) return;
-  setToken(t);
-  boot();
-}
-
-function showCreatePrompt() {
-  var defaultDate = nextSaturday();
-  $('#hmeta').textContent = '';
-  $('#plan').innerHTML =
-    '<div class="card" style="max-width:400px;margin:60px auto;padding:24px">' +
-    '<h2 style="margin-top:0">ยังไม่มีวาระที่จะมาถึง</h2>' +
-    '<p class="sub" style="margin-bottom:12px">เลือกวันที่ต้องการสร้างวาระ</p>' +
-    '<input type="date" id="new-date" class="f-in" value="' + defaultDate + '" style="margin-bottom:14px">' +
-    '<button class="btn o" onclick="createAndLoadFromInput()" style="width:100%">สร้างวาระ</button>' +
-    '<div id="cerr" class="hint" style="margin-top:8px;color:var(--red)"></div>' +
-    '</div>';
-}
-
-function createAndLoad(date) {
-  call('createMeeting', { date: date, week_no: isoWeek(date), theme: '' })
-    .then(function() { loadMeeting(date); })
-    .catch(function(err) {
-      if (err.badResponse) {
-        call('getUpcoming', { today: date })
-          .then(function(data) {
-            if (data.meeting && data.meeting.date === date) {
-              loadMeeting(date);
-            } else {
-              var el = document.getElementById('cerr');
-              if (el) el.textContent = String(err);
-              else $('#plan').innerHTML += '<p class="hint" style="color:var(--red);padding:10px 0">' + esc(String(err)) + '</p>';
-            }
-          })
-          .catch(function() {
-            var el = document.getElementById('cerr');
-            if (el) el.textContent = String(err);
-            else $('#plan').innerHTML += '<p class="hint" style="color:var(--red);padding:10px 0">' + esc(String(err)) + '</p>';
-          });
-      } else {
-        var el = document.getElementById('cerr');
-        if (el) el.textContent = String(err);
-        else $('#plan').innerHTML += '<p class="hint" style="color:var(--red);padding:10px 0">' + esc(String(err)) + '</p>';
-      }
-    });
-}
-
-function createAndLoadFromInput() {
-  var date = (document.getElementById('new-date') || {}).value;
-  if (!date) return;
-  createAndLoad(date);
-}
-
-function showError(msg) {
-  $('#hmeta').textContent = '';
-  $('#plan').innerHTML =
-    '<div class="card" style="padding:20px;margin-top:24px">' +
-    '<div style="font-weight:600;color:var(--red);margin-bottom:6px">เกิดข้อผิดพลาด</div>' +
-    '<div class="sub">' + esc(msg) + '</div>' +
-    '<button class="btn ghost" style="margin-top:14px" onclick="boot()">ลองใหม่</button>' +
-    '</div>';
-}
-
-function loadMeeting(date) {
-  $('#plan').innerHTML = '<p class="sub" style="padding:40px 0">กำลังโหลด…</p>';
-  callRead_('getMeeting', { date: date })
-    .then(function(data) {
-      if (!data.meeting) { showCreatePrompt(); return; }
-      LIVE = true;
-      mapData(data, date);
-      _saveCache(data);
-      render();
-    })
-    .catch(function(err) {
-      if (err.authFailed) {
-        localStorage.removeItem('nco_weekly_token');
-        showLogin();
-        var el = document.getElementById('lerr');
-        if (el) el.textContent = 'Passcode ไม่ถูกต้อง';
-      } else {
-        showError(String(err));
-      }
-    });
-}
+function logout() { try { localStorage.removeItem('nco_weekly_token'); } catch (e) {} LIVE = false; SCREEN = 'login'; draw(); const e = $('#lerr'); if (e) e.textContent = 'Passcode ไม่ถูกต้อง'; }
+function login() { const v = $('#pc').value.trim(); if (v) { setToken(v); boot(); } }
 
 function boot() {
-  if (!getToken()) { showLogin(); return; }
-  LIVE = false;
-  var _cached = _loadCache();
-  if (_cached) {
-    mapData(_cached.data, _cached.data.meeting.date);
-    render();
-    updateSaveStatus('stale');
-    callRead_('getUpcoming', { today: todayStr() })
-      .then(function(data) {
-        LIVE = true;
-        if (!data.meeting) { showCreatePrompt(); return; }
-        _saveCache(data);
-        if (!RUN.on) { mapData(data, data.meeting.date); render(); }
-        updateSaveStatus('clear');
-      })
-      .catch(function(err) {
-        if (err.authFailed) {
-          localStorage.removeItem('nco_weekly_token');
-          showLogin();
-          var el = document.getElementById('lerr');
-          if (el) el.textContent = 'Passcode ไม่ถูกต้อง';
-        } else {
-          updateSaveStatus('cached', _cacheMeta(_cached.ts));
-        }
-      });
-  } else {
-    $('#plan').innerHTML = '<p class="sub" style="padding:40px 0">กำลังโหลด…</p>';
-    callRead_('getUpcoming', { today: todayStr() })
-      .then(function(data) {
-        LIVE = true;
-        if (!data.meeting) { showCreatePrompt(); return; }
-        mapData(data, data.meeting.date);
-        _saveCache(data);
-        render();
-      })
-      .catch(function(err) {
-        if (err.authFailed) {
-          localStorage.removeItem('nco_weekly_token');
-          showLogin();
-          var el = document.getElementById('lerr');
-          if (el) el.textContent = 'Passcode ไม่ถูกต้อง';
-        } else {
-          showError(String(err));
-        }
-      });
-  }
-}
-
-// ป้ายเวอร์ชันมุมล่าง — ถ้า API คนละเวอร์ชันกับหน้าเว็บ แปลว่ายังไม่ได้ deploy GAS ตัวใหม่
-function paintVersion(){
-  var el=document.getElementById('ver'); if(!el)return;
-  var api=window.API_VERSION;
-  var bad=api&&api!==APP_VERSION;
-  el.textContent='v'+APP_VERSION+(bad?' · API '+(api==='old'?'ตัวเก่า':api)+' ยังไม่ได้ deploy':'');
-  el.classList.toggle('warn',!!bad);
-  el.title=api?('หน้าเว็บ '+APP_VERSION+' · API '+api):'หน้าเว็บ '+APP_VERSION;
-}
-
-function render(){
-  if (!M) return;
-  var pastBadge = M.isPast ? ' <span style="color:var(--amber)">· ประชุมที่ผ่านมา</span>' : '';
-  $('#hmeta').innerHTML = '<span style="cursor:pointer;text-decoration:underline dotted" onclick="editDate()" title="กดเพื่อเลื่อนวันประชุม">' +
-    esc(M.dateLabel) + ' · Week ' + M.week + '</span>' + pastBadge;
-  if(TAB==='plan') $('#plan').innerHTML=planView();
-  if(TAB==='run')  $('#run').innerHTML=runView();
-  if(TAB==='recap')$('#recap').innerHTML=recapView();
-  if(TAB==='tasks')$('#tasks').innerHTML=tasksView();
-  document.body.classList.toggle('stage-mode',TAB==='run'&&PROJ);
-  applyEditLock_();
-}
-
-/* ================= EDIT LOCK ================= */
-// ปิดช่องแก้ไขทั้งหมดใน plan ขณะที่ยังไม่ได้ข้อมูลสด ยกเว้นปุ่ม next-week-btn
-function applyEditLock_() {
-  var locked = !LIVE;
-  document.querySelectorAll('#plan input, #plan select, #plan textarea, #plan button').forEach(function(el) {
-    if (el.id === 'next-week-btn') return;
-    el.disabled = locked;
+  if (!getToken()) { SCREEN = 'login'; return draw(); }
+  LIVE = false; SCREEN = 'load';
+  const c = store.get(CACHE_KEY);
+  if (c && c.data && c.data.meeting && Date.now() - c.ts < 7 * 864e5) { try { M = buildState(c.data); SCREEN = ''; restoreRun(); if (RUN.on) TAB = 'run'; } catch (e) { M = null; SCREEN = 'load'; } }
+  draw(); saveStatus('กำลังอัปเดต');
+  refresh().catch(err => {
+    if (err.authFailed) return logout();
+    if (!M) { SCREEN = 'error'; ERR = err.message; draw(); }
+    saveStatus('ออฟไลน์ ดูได้อย่างเดียว กดเพื่อลองใหม่', true);
   });
 }
+let ERR = '';
+// ส่งของที่ค้างในคิวให้หมดก่อน แล้วค่อยดึงข้อมูลสด ข้อมูลเก่าจะได้ไม่ทับของใหม่
+function refresh() {
+  return drained().then(() => callRead_('getUpcoming', { today: today() })).then(d => {
+    if (!d.meeting) { LIVE = true; M = null; SCREEN = 'empty'; saveStatus(''); return draw(); }
+    load(d); if (RUN.on) TAB = 'run'; saveStatus(''); draw();
+  });
+}
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); flush(); return; }
+  const idle = LIVE && M && !RUN.on && !dirtyTimer && !Q.length && !$('#dlg').open && !/INPUT|TEXTAREA|SELECT/.test(document.activeElement.tagName);
+  if (Date.now() - hiddenAt > 60000 && idle && M.date >= today()) refresh().catch(() => {});
+});
 
-/* ================= VISIBILITY REVALIDATE ================= */
-document.addEventListener('visibilitychange', function() {
-  if (document.hidden) {
-    _hiddenAt = Date.now();
-  } else {
-    var elapsed = Date.now() - _hiddenAt;
-    _hiddenAt = 0;
-    // ยิง silent revalidate เมื่อกลับมาที่ tab หลัง 60 วินาที
-    // ข้าม: กำลังจับเวลาอยู่, มีงานรอบันทึกอยู่, ยังไม่ได้ login
-    if (elapsed > 60000 && !RUN.on && !_dirtyTimer && M) {
-      updateSaveStatus('stale');
-      callRead_('getUpcoming', { today: todayStr() })
-        .then(function(data) {
-          if (!data.meeting) { updateSaveStatus('clear'); return; }
-          LIVE = true;
-          _saveCache(data);
-          if (!RUN.on) { mapData(data, data.meeting.date); render(); }
-          updateSaveStatus('clear');
-        })
-        .catch(function() { updateSaveStatus('clear'); });
-    }
+/* =====================================================================
+   วาดหน้าและรับคำสั่ง
+   ===================================================================== */
+const SCREENS = {
+  load: () => '<div class="center"><p>กำลังโหลดวาระ</p></div>',
+  login: () => '<div class="center"><h1>เข้าใช้งาน</h1><label for="pc">Passcode</label><input id="pc" type="password" autocomplete="current-password"><button class="btn amber" data-a="login">เข้าใช้งาน</button><p class="bad" id="lerr" role="alert"></p></div>',
+  empty: () => '<div class="center"><h1>ยังไม่มีวาระประชุม</h1><p>เลือกวันประชุมก่อน แล้วค่อยใส่เรื่อง</p><button class="btn amber" data-a="when" data-v="new">เลือกวันประชุม</button></div>',
+  error: () => `<div class="center"><h1>โหลดวาระไม่สำเร็จ</h1><p>${esc(ERR)}</p><button class="btn amber" data-a="retry">ลองใหม่</button></div>`
+};
+function draw() {
+  $('#tabs').hidden = !!SCREEN;
+  if (SCREEN) { $('#app').innerHTML = SCREENS[SCREEN](); return; }
+  if (!M) return;
+  $('#tabs').innerHTML = [['plan', 'เตรียม'], ['run', 'ประชุม'], ['recap', 'สรุป']].map(([k, n]) => `<button data-a="tab" data-v="${k}" ${TAB === k ? 'aria-current="page"' : ''}>${n}</button>`).join('');
+  if (TAB === 'run' && !get(RUN.id)) { const n = seq().find(i => i.st === 'todo') || seq()[0]; RUN.id = n ? n.id : ''; RUN.base = n ? n.spent : 0; RUN.on = false; }
+  $('#app').innerHTML = { plan: planView, run: runView, recap: recapView }[TAB]();
+  if (!LIVE) $('#app').querySelectorAll('input,textarea,select').forEach(e => { e.disabled = true; });
+  if (TAB === 'run' && $('#oil')) { Oil.mount($('#oil'), $('#lb'), $('#tank'), () => !FX.live()); paintClock(); }
+  if (LIVE && TAB === 'plan' && !TASKS && !loadTasks.busy) loadTasks();
+  if (LIVE && TAB === 'recap' && !LIST) loadList();
+}
+function paintVersion() {
+  const el = $('#ver'), api = window.API_VERSION, bad = api && api !== APP_VERSION;
+  el.textContent = 'v' + APP_VERSION + (bad ? ' API ' + (api === 'old' ? 'ตัวเก่า' : api) + ' ยังไม่ได้ deploy' : '');
+  el.classList.toggle('warn', !!bad);
+}
+
+const endCaret = id => { const t = $(id); if (t) { t.focus(); if (t.setSelectionRange) t.setSelectionRange(t.value.length, t.value.length); } };
+// คำสั่งที่คืน true วาดหน้าเองแล้วหรือไม่ต้องวาดใหม่
+const VIEW = ['tab', 'open', 'ses', 'share', 'cp', 'rec', 'fx', 'full', 'cls', 'login', 'retry', 'pick'];
+const A = {
+  tab(v) { TAB = v; R = null; if (v !== 'run') fullscreen(false); scrollTo(0, 0); },
+  open(v, id) { OPEN = OPEN === id ? '' : id; },
+  ses(v) { SES = v; draw(); $('#nq').focus(); return true; },
+  min(v, id) { const i = get(id); i.min = Math.max(5, i.min + +v); markDirty(); },
+  mv(v, id) {
+    const i = get(id), l = of(i.s), j = l[l.indexOf(i) + +v];
+    if (!j) return;
+    const a = M.items.indexOf(i), b = M.items.indexOf(j); M.items[a] = j; M.items[b] = i; markDirty();
+  },
+  sw(v, id) { const i = get(id); i.s = i.s === 'am' ? 'pm' : 'am'; markDirty(); },
+  del(v, id) { const u = snap(), i = get(id); M.items = M.items.filter(x => x !== i); if (RUN.id === id) { RUN.id = ''; setClock(0, false); } markDirty(); toast('ลบ ' + i.t.slice(0, 28) + ' แล้ว', u); },
+  reg(v) { const r = REG[v]; M.items.push(mkItem({ s: r[2], t: r[0], min: r[1] })); markDirty(); toast('เพิ่มในช่วง' + ses(r[2]).name + 'แล้ว'); },
+  pull(v, id) {
+    const u = snap(), p = M.loose.find(x => x.item_id === id);
+    M.loose = M.loose.filter(x => x !== p);
+    M.items.push(mkItem({ t: p.topic, own: p.owner, min: +p.planned_min || 15, carryFrom: id, prevNote: String(p.note || ''), n: 2 }));
+    markDirty(); toast('ใส่วาระช่วงบ่ายแล้ว', u);
+  },
+  drop(v, id) {
+    const p = M.loose.find(x => x.item_id === id);
+    M.loose = M.loose.filter(x => x !== p);
+    const t = setTimeout(() => enqueue('closeItem', { meeting_id: p.meeting_id, item_id: id, status: 'done' }), 6000);
+    toast('ปิดเรื่องแล้ว', () => { clearTimeout(t); M.loose.push(p); });
+  },
+  task(v, id) {
+    const u = snap(), a = TASKS.open.find(x => x.action_id === id);
+    M.items.push(mkItem({ t: '[ติดตาม] ' + a.action + (a.assignee ? ' (' + a.assignee + ')' : ''), min: 5, carryFrom: id }));
+    markDirty(); toast('ใส่วาระช่วงบ่ายแล้ว', u);
+  },
+  reopen(v, id) { const a = TASKS.closed.find(x => x.action_id === id); TASKS.closed = TASKS.closed.filter(x => x !== a); TASKS.open.push(a); enqueue('reopenAction', { action_id: id }); },
+  tasks() { loadTasks(); },
+  share() { copy(agendaText()); return true; },
+  start() { startMeeting(); return true; },
+  tog() { setClock(secNow(), !RUN.on); },
+  bump() { get(RUN.id).min += 5; markDirty(); draw(); Oil.pour(); return true; },
+  full() { fullscreen(!document.body.classList.contains('full')); },
+  fx() { FX.toggle(); },
+  nm(v) { const i = get(RUN.id); i.note = (i.note.trimEnd() ? i.note.trimEnd() + '\n' : '') + v + ': '; markDirty(); draw(); endCaret('#nt'); return true; },
+  dice() { roll(); return true; },
+  na() { addAct(); draw(); endCaret('#na'); return true; },
+  xa(v, id) { const i = get(RUN.id); i.acts = i.acts.filter(a => a.id !== id); TASKS = null; enqueue('deleteAction', { action_id: id }); },
+  jump(v, id) { const c = get(RUN.id); addAct(); if (c && c.id !== id) { c.spent = secNow(); RUN.id = id; setClock(get(id).spent, RUN.on); markDirty(); } scrollTo(0, 0); },
+  park() { const t = $('#ins').value.trim(); if (!t) { $('#ins').focus(); return true; } M.parks.push(t); enqueue('addParking', { meeting_id: M.mid, text: t, park_id: newId('P') }); toast('พักไว้แล้ว'); },
+  fin(v) { finish(v); return true; },
+  rec(v) { openRecap(v); return true; },
+  cp() { copy(recapText(R || M)); return true; },
+  when(v) { openDates(v); return true; },
+  pick(v) { DD.sel = v; drawDates(); return true; },
+  okd() { confirmDate(); return true; },
+  cls() { $('#dlg').close(); return true; },
+  login() { login(); return true; },
+  retry() { if (LIVE) pump(); else boot(); return true; }
+};
+function act(name, v, id) {
+  if (!LIVE && !VIEW.includes(name)) return toast('รอข้อมูลล่าสุดสักครู่');
+  if (A[name](v, id) !== true) draw();
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b) act(b.dataset.a, b.dataset.v, b.dataset.id); });
+
+document.addEventListener('input', e => {
+  const t = e.target, v = t.value;
+  if (t.id === 'nq') { DRAFT = v; $('#hint').innerHTML = hintView(); }
+  else if (t.id === 'na') { NA = v; saveRun(); }
+  else if (t.id === 'naw') { NAW = v; saveRun(); }
+  else if (t.dataset.f && get(t.dataset.id)) { get(t.dataset.id)[t.dataset.f] = v; markDirty(); }
+});
+document.addEventListener('change', e => {
+  const t = e.target, id = t.dataset.id;
+  if (t.id === 'dpk') { if (t.value) { DD.sel = t.value; drawDates(); } return; }
+  if (t.dataset.c === 'rec') { if (t.value) openRecap(t.value); return; }
+  if (t.dataset.c) {   // ติ๊กงานเสร็จ
+    if (!LIVE) return;
+    const items = snap(), old = TASKS, a = TASKS && TASKS.open.find(x => x.action_id === id);
+    M.items.forEach(i => { i.prevActs = i.prevActs.filter(x => x.id !== id); });
+    if (a) TASKS = { open: TASKS.open.filter(x => x !== a), closed: [a].concat(TASKS.closed) };
+    enqueue('closeAction', { action_id: id });
+    toast('งานนี้เสร็จแล้ว', () => { items(); TASKS = old; enqueue('reopenAction', { action_id: id }); });
+    return draw();
+  }
+  if (t.dataset.f && TAB === 'plan') setTimeout(() => { if (!$('.more') || !$('.more').contains(document.activeElement)) draw(); });
+});
+document.addEventListener('keydown', e => {
+  if (e.isComposing || $('#dlg').open) return;
+  const t = e.target;
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && TAB === 'run') { e.preventDefault(); return finish('done'); }
+  if (e.key === 'Escape' && document.body.classList.contains('full')) { fullscreen(false); return draw(); }
+  if (e.key !== 'Enter' || (!LIVE && t.id !== 'pc')) return;
+  if (t.id === 'pc') login();
+  if (t.id === 'nq' && addLines(t.value).length) { DRAFT = ''; draw(); $('#nq').focus(); toast('เพิ่มแล้ว'); }
+  if (t.id === 'na') act('na');
+  if (t.dataset.f === 't') { t.blur(); draw(); }
+  if (t.id === 'ins' && t.value.trim()) {
+    const p = parse(t.value), c = get(RUN.id);
+    if (!p.t) return;
+    M.items.splice(M.items.indexOf(c) + 1, 0, mkItem({ t: p.t, own: p.own, min: p.min, s: c.s }));
+    markDirty(); draw(); toast('แทรกเป็นเรื่องถัดไปแล้ว');
   }
 });
+document.addEventListener('paste', e => {
+  if (e.target.id !== 'nq' || !LIVE) return;
+  const x = e.clipboardData.getData('text');
+  if (!/\n/.test(x.trim())) return;
+  e.preventDefault();
+  const u = snap(), r = addLines(x); draw(); toast('เพิ่ม ' + r.length + ' เรื่องแล้ว', u);
+});
+
+/* ลากสลับลำดับ */
+let dragId = '';
+const clearTgt = () => document.querySelectorAll('.tgt').forEach(x => x.classList.remove('tgt'));
+document.addEventListener('dragstart', e => {
+  const l = e.target.closest && e.target.closest('.it');
+  if (!l || !LIVE || l.querySelector('.more')) { if (l) e.preventDefault(); return; }
+  dragId = l.dataset.id; l.classList.add('drag'); e.dataTransfer.setData('text/plain', dragId); e.dataTransfer.effectAllowed = 'move';
+});
+document.addEventListener('dragover', e => {
+  const l = e.target.closest && e.target.closest('.list');
+  if (!dragId || !l) return;
+  e.preventDefault(); clearTgt(); const it = e.target.closest('.it'); if (it) it.classList.add('tgt');
+});
+document.addEventListener('drop', e => {
+  const l = e.target.closest && e.target.closest('.list');
+  if (!dragId || !l) return;
+  e.preventDefault();
+  const i = get(dragId), it = e.target.closest('.it'), to = it && get(it.dataset.id);
+  if (to === i) return;
+  M.items.splice(M.items.indexOf(i), 1); i.s = l.dataset.s;
+  if (to) M.items.splice(M.items.indexOf(to), 0, i); else M.items.push(i);
+  markDirty();
+});
+document.addEventListener('dragend', () => { if (dragId) { dragId = ''; draw(); } });
 
 paintVersion();
 boot();

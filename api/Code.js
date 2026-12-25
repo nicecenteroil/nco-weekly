@@ -42,7 +42,7 @@ function setupSheets() {
 // ---------------------------------------------------------------
 // Version
 // ---------------------------------------------------------------
-var VERSION = '1.6.2';
+var VERSION = '2.0.0';
 
 // ---------------------------------------------------------------
 // Helpers
@@ -194,7 +194,9 @@ function buildMeetingPayload_(meeting) {
   var carriedRefs = {};   // action_id / item_id ต้นทางที่ถูกยกเข้าประชุมนี้แล้ว
   items.forEach(function(r) {
     var src = String(r.carry_from || '');
+    r.seen = 1;   // อยู่ในวาระมากี่ครั้งแล้ว นับรวมครั้งนี้
     if (!src) return;
+    r.seen += carryChain_(src, itemsById).filter(function(id) { return !!itemsById[id]; }).length;
     carriedRefs[src] = true;
     var srcItem = itemsById[src];
     if (srcItem) {
@@ -215,7 +217,41 @@ function buildMeetingPayload_(meeting) {
            !carriedRefs[String(r.action_id)] && !carriedRefs[String(r.item_id)];
   });
   return { ok: true, data: { meeting: meeting, sessions: sessions, items: items, actions: actions,
-                             parking: parking, openActions: openActions } };
+                             parking: parking, openActions: openActions,
+                             loose: looseTopics_(mid, allItems, itemsById) } };
+}
+
+// หัวข้อที่ตกหล่น — เคยอยู่ในวาระ 60 วันล่าสุด ยังไม่จบ และไม่ได้ถูกยกเข้าประชุมไหนที่กำลังจะถึง
+function looseTopics_(mid, allItems, itemsById) {
+  var tz      = 'Asia/Bangkok';
+  var today   = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
+  var cutoff  = Utilities.formatDate(new Date(Date.now() - 60 * 86400000), tz, 'yyyy-MM-dd');
+  var meets   = {};
+  rowsToObjects_(readAll_('MEETINGS')).forEach(function(m) {
+    var d = toDateStr_(m.date), done = String(m.status) === 'done';
+    meets[m.meeting_id] = { date: d, active: m.meeting_id === mid || (d >= today && !done) };
+  });
+  var key = function(r) { return String(r.topic).trim(); };
+  var groups = {}, lastByTopic = {}, activeTopic = {};
+  allItems.forEach(function(r) {
+    var m = meets[r.meeting_id];
+    if (!m) return;
+    var chain = carryChain_(String(r.item_id), itemsById);
+    var root  = chain[chain.length - 1];
+    if (/^A-/.test(root)) return;   // หัวข้อ [ติดตาม] มีงานต้นทางอยู่ในรายการงานค้างแล้ว
+    var g = groups[root] || (groups[root] = { closed: false, item: null, date: '' });
+    if (r.status === 'done' || m.active) g.closed = true;
+    if (m.active) activeTopic[key(r)] = true;
+    if (m.date > g.date) { g.date = m.date; g.item = r; }
+    if (m.date > (lastByTopic[key(r)] || '')) lastByTopic[key(r)] = m.date;
+  });
+  return Object.keys(groups).map(function(k) { return groups[k]; }).filter(function(g) {
+    return !g.closed && g.item && g.date >= cutoff && g.date <= today &&
+           !activeTopic[key(g.item)] && lastByTopic[key(g.item)] === g.date;
+  }).map(function(g) {
+    return { item_id: g.item.item_id, meeting_id: g.item.meeting_id, topic: g.item.topic, owner: g.item.owner,
+             planned_min: g.item.planned_min, status: g.item.status, note: g.item.note, date: g.date };
+  });
 }
 
 // ---------------------------------------------------------------
@@ -243,6 +279,7 @@ function doPost(e) {
       case 'closeItem':          return out_(handleCloseItem_(payload));
       case 'addParking':         return out_(handleAddParking_(payload));
       case 'closeAction':        return out_(handleCloseAction_(payload));
+      case 'deleteAction':       return out_(handleDeleteAction_(payload));
       case 'listMeetings':       return out_(handleListMeetings_(payload));
       case 'listActions':        return out_(handleListActions_(payload));
       case 'reopenAction':       return out_(handleReopenAction_(payload));
@@ -409,7 +446,8 @@ function handleCreateMeeting_(payload) {
         .forEach(function(orig) {
           carryChain_(String(orig.item_id), itemsById).forEach(function(id) { covered[id] = true; });
           newItems.push({
-            item_id: uid_('I'), meeting_id: mid, session_id: pmSid, seq: seq++,
+            item_id: uid_('I'), meeting_id: mid, seq: seq++,
+            session_id: mid + (/-am$/.test(String(orig.session_id)) ? '-am' : '-pm'),   // เรื่องช่วงเช้าอยู่ช่วงเช้าต่อ
             topic: orig.topic, owner: orig.owner, planned_min: orig.planned_min,
             actual_sec: '', note: '', status: 'todo', carry_from: orig.item_id, updated_at: ts
           });
@@ -464,6 +502,7 @@ function handleRescheduleMeeting_(payload) {
       if (String(data[j][idIdx]) === mid) {
         sheet.getRange(j + 1, dtIdx  + 1, 1, 1).setValues([["'" + newDate]]);
         sheet.getRange(j + 1, updIdx + 1, 1, 1).setValues([["'" + ts]]);
+        sheet.getRange(j + 1, h.indexOf('week_no') + 1, 1, 1).setValue(isoWeek_(newDate));
         console.log('rescheduleMeeting: ' + mid + ' → ' + newDate);
         return { ok: true, data: { meeting_id: mid, new_date: newDate } };
       }
@@ -543,9 +582,12 @@ function handleCloseItem_(payload) {
       }, ts);
     }
 
-    if (payload.action) {
+    // หน้าเว็บส่ง action_id มาเอง ยิงซ้ำจึงไม่เกิดงานซ้อน
+    var dup = payload.action && payload.action_id &&
+      rowsToObjects_(readAll_('ACTIONS')).some(function(a) { return String(a.action_id) === payload.action_id; });
+    if (payload.action && !dup) {
       appendRows_('ACTIONS', [{
-        action_id: uid_('A'), meeting_id: payload.meeting_id, item_id: payload.item_id,
+        action_id: payload.action_id || uid_('A'), meeting_id: payload.meeting_id, item_id: payload.item_id,
         action: payload.action, assignee: payload.assignee || '',
         due_date: payload.due_date || '', done: 'FALSE', closed_at: ''
       }]);
@@ -571,7 +613,9 @@ function handleAddParking_(payload) {
   lock.waitLock(10000);
   try {
     var ts  = now_();
-    var pid = uid_('P');
+    var pid = payload.park_id || uid_('P');
+    var dup = rowsToObjects_(readAll_('PARKING')).some(function(p) { return String(p.park_id) === pid; });
+    if (dup) return { ok: true, data: { park_id: pid } };
     appendRows_('PARKING', [{
       park_id: pid, meeting_id: payload.meeting_id, text: payload.text, created_at: ts
     }]);
@@ -617,6 +661,23 @@ function handleCloseAction_(payload) {
 }
 
 // เปิดงานที่ปิดไปกลับคืน (กดติ๊กผิด)
+function handleDeleteAction_(payload) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(10000);
+  try {
+    var sheet = sh_('ACTIONS');
+    var data  = sheet.getDataRange().getValues();
+    var idIdx = data[0].indexOf('action_id');
+    for (var i = data.length - 1; i >= 1; i--) {
+      if (String(data[i][idIdx]) === payload.action_id) { sheet.deleteRow(i + 1); break; }
+    }
+    return { ok: true, data: { action_id: payload.action_id } };
+  } finally {
+    SpreadsheetApp.flush();
+    lock.releaseLock();
+  }
+}
+
 function handleReopenAction_(payload) {
   var lock = LockService.getScriptLock();
   lock.waitLock(10000);
